@@ -34,6 +34,11 @@ const rsaAlgOpts = {
 
 const AES_KW_IV = Buffer.from('a6a6a6a6a6a6a6a6', 'hex');
 
+// Upper bound for the inflated plaintext of a zip:"DEF" token, unless the
+// caller of decrypt passes another maxDecompressedLength. Protects against
+// decompression bombs; tokens may be minted by anyone holding a public key.
+const DEFAULT_MAX_DECOMPRESSED_LENGTH = 64 * 1024 * 1024;
+
 const encAlgOpts = {
     A128GCM: { keyLength: 128, nodeJsCipherId: 'aes-128-gcm' },
     A192GCM: { keyLength: 192, nodeJsCipherId: 'aes-192-gcm' },
@@ -418,7 +423,27 @@ function parse(token) {
     return r;
 }
 
-function decrypt(token, jwk) {
+function _decryptPrelude(options) {
+    if (options === undefined || options === null) {
+        options = {};
+    }
+    if (! ((typeof options === 'object') && ! Array.isArray(options))) {
+        throw new Error('Invalid options');
+    }
+    for (const k of Object.keys(options)) {
+        if (k !== 'maxDecompressedLength') {
+            throw new Error('Unknown option: ' + k);
+        }
+    }
+    const maxDecompressedLength = options.maxDecompressedLength ?? DEFAULT_MAX_DECOMPRESSED_LENGTH;
+    if (! (Number.isSafeInteger(maxDecompressedLength) && (maxDecompressedLength > 0))) {
+        throw new Error('Invalid maxDecompressedLength option');
+    }
+    return { maxDecompressedLength };
+}
+
+function decrypt(token, jwk, options) {
+    const { maxDecompressedLength } = _decryptPrelude(options);
     const t = parse(token);
     const enc = t.headerData?.enc;
     if (! encAlgOpts[enc]) {
@@ -427,6 +452,7 @@ function decrypt(token, jwk) {
     if (! [ null, undefined, 'DEF' ].includes(t.headerData?.zip)) {
         throw new Error('Invalid payload compression');
     }
+    const inflateOpts = { maxOutputLength: maxDecompressedLength };
     var plaintext;
     try {
         const key = _recoverCek(t, jwk);
@@ -438,7 +464,7 @@ function decrypt(token, jwk) {
                          t.tag,
                          t.header);
         if (t.headerData.zip === 'DEF') {
-            plaintext = zlib.inflateRawSync(plaintext);
+            plaintext = zlib.inflateRawSync(plaintext, inflateOpts);
         }
     } catch (_) {
         plaintext = undefined;
@@ -448,7 +474,7 @@ function decrypt(token, jwk) {
         try {
             plaintext = _dec(t.ciphertext, jwk, t.iv, t.tag, t.header);
             if (t.headerData.zip === 'DEF') {
-                plaintext = zlib.inflateRawSync(plaintext);
+                plaintext = zlib.inflateRawSync(plaintext, inflateOpts);
             }
         } catch (_) {
             plaintext = undefined;
@@ -461,7 +487,8 @@ function decrypt(token, jwk) {
     return payload;
 }
 
-async function decryptAsync(token, jwk) {
+async function decryptAsync(token, jwk, options) {
+    const { maxDecompressedLength } = _decryptPrelude(options);
     const t = parse(token);
     const enc = t.headerData?.enc;
     if (! encAlgOpts[enc]) {
@@ -470,6 +497,7 @@ async function decryptAsync(token, jwk) {
     if (! [ null, undefined, 'DEF' ].includes(t.headerData?.zip)) {
         throw new Error('Invalid payload compression');
     }
+    const inflateOpts = { maxOutputLength: maxDecompressedLength };
     var plaintext;
     try {
         const key = await _recoverCekAsync(t, jwk);
@@ -481,7 +509,7 @@ async function decryptAsync(token, jwk) {
                          t.tag,
                          t.header);
         if (t.headerData.zip === 'DEF') {
-            plaintext = await inflateRaw(plaintext);
+            plaintext = await inflateRaw(plaintext, inflateOpts);
         }
     } catch (_) {
         plaintext = undefined;
@@ -491,7 +519,7 @@ async function decryptAsync(token, jwk) {
         try {
             plaintext = _dec(t.ciphertext, jwk, t.iv, t.tag, t.header);
             if (t.headerData.zip === 'DEF') {
-                plaintext = await inflateRaw(plaintext);
+                plaintext = await inflateRaw(plaintext, inflateOpts);
             }
         } catch (_) {
             plaintext = undefined;
@@ -546,7 +574,7 @@ function _recoverCek(t, jwk) {
          /^[0-9a-zA-Z_-]{2,}$/.test(t.headerData?.iv) &&
          /^[0-9a-zA-Z_-]{2,}$/.test(t.headerData?.tag))) {
         return _dec(t.key,
-                    jwk,
+                    _kwUnwrapKey(jwk, t.headerData.alg),
                     Buffer.from(t.headerData.iv, 'base64url'),
                     Buffer.from(t.headerData.tag, 'base64url'));
     } else if ((simpleKwAlgOpts[t.headerData?.alg] &&
@@ -579,6 +607,16 @@ function _recoverCek(t, jwk) {
         return _mlKemKdf(m.alg, m.keyBits, m.keyBytes, crypto.decapsulate(m.privateKey, m.ct));
     }
     throw new Error('Invalid token encryption');
+}
+
+// encrypt accepts an A*GCMKW key without an alg member; _dec picks the
+// cipher from jwk.alg, so such a key takes the alg of the token. A key
+// that has an alg is passed on unchanged.
+function _kwUnwrapKey(jwk, alg) {
+    if (jwk && (typeof jwk === 'object') && [ null, undefined ].includes(jwk.alg)) {
+        return Object.assign({}, jwk, { alg });
+    }
+    return jwk;
 }
 
 async function _recoverCekAsync(t, jwk) {

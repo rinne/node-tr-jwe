@@ -341,6 +341,80 @@ function testMlKem(variant, compressPayload) {
     assert.throws(() => encrypt('A256GCMKW', k, payload, { extendedReturn: 'yes' }), /Invalid extendedReturn/);
 })();
 
+// An A*GCMKW key without an alg member is accepted by encrypt and must
+// decrypt and unwrap with the same key. A key with a non-matching alg
+// must still fail.
+(function gcmKwKeyWithoutAlgRoundTrips() {
+    for (const [ alg, keyBytes ] of [ [ 'A128GCMKW', 16 ], [ 'A192GCMKW', 24 ], [ 'A256GCMKW', 32 ] ]) {
+        const k = { kty: 'oct', k: crypto.randomBytes(keyBytes).toString('base64url') };
+        const token = encrypt(alg, k, payload);
+        assert.equal(parseHeader(token).alg, alg);
+        assert.deepEqual(decrypt(token, k), payload);
+        assert.equal(unwrap(token, k).alg, parseHeader(token).enc);
+        assert.equal(k.alg, undefined);
+    }
+    const k = { kty: 'oct', k: crypto.randomBytes(32).toString('base64url') };
+    const token = encrypt('A256GCMKW', k, payload);
+    assert.throws(() => decrypt(token, { ...k, alg: 'A128GCMKW' }), /Unable to decrypt JWE token/);
+    assert.throws(() => decrypt(token, { kty: 'oct', k: crypto.randomBytes(16).toString('base64url') }),
+                  /Unable to decrypt JWE token/);
+})();
+
+// Decompression is bounded by maxDecompressedLength (default 64 MiB);
+// the limit is inclusive. Uncompressed payloads are not limited.
+const MAX_DECOMPRESSED_DEFAULT = 64 * 1024 * 1024;
+
+(function decompressionIsBounded() {
+    const big = 'a'.repeat(100000);
+    const bigLength = JSON.stringify(big).length;
+    const k = cipherKeyGen('A256GCMKW');
+    const token = encrypt('A256GCMKW', k, big, { compressPayload: true });
+    assert.ok(token.length < bigLength / 10);
+    assert.equal(decrypt(token, k), big);
+    assert.equal(decrypt(token, k, { maxDecompressedLength: bigLength }), big);
+    assert.throws(() => decrypt(token, k, { maxDecompressedLength: bigLength - 1 }),
+                  /Unable to decrypt JWE token/);
+    // dir tokens go through the content-key fallback path as well.
+    const dk = { kty: 'oct', k: crypto.randomBytes(32).toString('base64url') };
+    const dirToken = encrypt('dir', dk, big, { compressPayload: true });
+    assert.equal(decrypt(dirToken, dk, { maxDecompressedLength: bigLength }), big);
+    assert.throws(() => decrypt(dirToken, dk, { maxDecompressedLength: bigLength - 1 }),
+                  /Unable to decrypt JWE token/);
+    const plainToken = encrypt('A256GCMKW', k, big);
+    assert.equal(decrypt(plainToken, k, { maxDecompressedLength: 1 }), big);
+    // unwrap does not inflate anything.
+    assert.equal(unwrap(token, k).alg, 'A256GCM');
+})();
+
+(function decompressionDefaultLimit() {
+    const over = 'a'.repeat(MAX_DECOMPRESSED_DEFAULT - 1);   // JSON is 2 bytes longer
+    const exact = 'a'.repeat(MAX_DECOMPRESSED_DEFAULT - 2);
+    const k = cipherKeyGen('A256GCMKW');
+    const overToken = encrypt('A256GCMKW', k, over, { compressPayload: true });
+    assert.throws(() => decrypt(overToken, k), /Unable to decrypt JWE token/);
+    assert.equal(decrypt(overToken, k, { maxDecompressedLength: MAX_DECOMPRESSED_DEFAULT + 1 }).length,
+                 over.length);
+    const exactToken = encrypt('A256GCMKW', k, exact, { compressPayload: true });
+    assert.equal(decrypt(exactToken, k).length, exact.length);
+})();
+
+// Bad decrypt options must throw.
+(function decryptRejectsBadOptions() {
+    const k = cipherKeyGen('A256GCMKW');
+    const token = encrypt('A256GCMKW', k, payload);
+    assert.deepEqual(decrypt(token, k, null), payload);
+    assert.deepEqual(decrypt(token, k, {}), payload);
+    assert.throws(() => decrypt(token, k, 'nope'), /Invalid options/);
+    assert.throws(() => decrypt(token, k, []), /Invalid options/);
+    assert.throws(() => decrypt(token, k, { unknown: 1 }), /Unknown option/);
+    assert.deepEqual(decrypt(token, k, { maxDecompressedLength: null }), payload);
+    assert.deepEqual(decrypt(token, k, { maxDecompressedLength: undefined }), payload);
+    for (const bad of [ 0, -1, 1.5, '10', Infinity, NaN, 2 ** 53, true ]) {
+        assert.throws(() => decrypt(token, k, { maxDecompressedLength: bad }),
+                      /Invalid maxDecompressedLength option/);
+    }
+})();
+
 // Asynchronous API. Round-trips every key management mode and checks
 // sync/async interop in both directions.
 async function testAsyncMode(alg, encKey, decKey, compressPayload) {
@@ -420,6 +494,33 @@ async function testAsyncMode(alg, encKey, decKey, compressPayload) {
         assert.equal(r.contentEncryptionKey.kty, 'oct');
         assert.equal(r.contentEncryptionKey.alg, parseHeader(r.token).enc);
         assert.deepEqual(await decryptAsync(r.token, r.contentEncryptionKey), payload);
+    }
+
+    // Alg-less A*GCMKW keys round-trip asynchronously too.
+    {
+        const k = { kty: 'oct', k: crypto.randomBytes(32).toString('base64url') };
+        const token = await encryptAsync('A256GCMKW', k, payload);
+        assert.deepEqual(await decryptAsync(token, k), payload);
+        assert.equal((await unwrapAsync(token, k)).alg, 'A256GCM');
+    }
+
+    // Asynchronous decompression honours maxDecompressedLength.
+    {
+        const big = 'a'.repeat(100000);
+        const bigLength = JSON.stringify(big).length;
+        const k = cipherKeyGen('A256GCMKW');
+        const token = await encryptAsync('A256GCMKW', k, big, { compressPayload: true });
+        assert.equal(await decryptAsync(token, k), big);
+        assert.equal(await decryptAsync(token, k, { maxDecompressedLength: bigLength }), big);
+        await assert.rejects(decryptAsync(token, k, { maxDecompressedLength: bigLength - 1 }),
+                             /Unable to decrypt JWE token/);
+        const over = 'a'.repeat(MAX_DECOMPRESSED_DEFAULT - 1);
+        const overToken = await encryptAsync('A256GCMKW', k, over, { compressPayload: true });
+        await assert.rejects(decryptAsync(overToken, k), /Unable to decrypt JWE token/);
+        await assert.rejects(decryptAsync(token, k, 'nope'), /Invalid options/);
+        await assert.rejects(decryptAsync(token, k, { unknown: 1 }), /Unknown option/);
+        await assert.rejects(decryptAsync(token, k, { maxDecompressedLength: 0 }),
+                             /Invalid maxDecompressedLength option/);
     }
 
     // Bad input must reject (not throw synchronously).
