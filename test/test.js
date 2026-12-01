@@ -6,7 +6,9 @@ const assert = require('node:assert/strict');
 
 const crypto = require('node:crypto');
 
-const { encrypt, encryptAsync, decrypt, decryptAsync, unwrap, unwrapAsync } = require('..');
+const { encrypt, encryptAsync, decrypt, decryptAsync, unwrap, unwrapAsync,
+        encryptJson, encryptJsonAsync, decryptJson, decryptJsonAsync,
+        unwrapJson, unwrapJsonAsync } = require('..');
 const { cipherKeyGen, ecKeyGen, macKeyGen, mlKemKeyGen } = require('tr-jwk');
 const { kmac256 } = require('tr-kmac');
 
@@ -415,6 +417,437 @@ const MAX_DECOMPRESSED_DEFAULT = 64 * 1024 * 1024;
     }
 })();
 
+// ECDH-ES key agreement with AES key wrap (RFC 7518 section 4.6) in the
+// compact serialization. Unlike direct ECDH-ES, a wrong key fails already
+// in the key unwrap.
+const ecdhKwEnc = { 'ECDH-ES+A128KW': 'A128GCM', 'ECDH-ES+A192KW': 'A192GCM', 'ECDH-ES+A256KW': 'A256GCM' };
+
+function testEcdhKw(alg, crv, compressPayload) {
+    const kp = ecKeyGen(crv);
+    const token = encrypt(alg, kp.publicKey, payload, { compressPayload });
+    const parts = token.split('.');
+    const header = parseHeader(token);
+
+    assert.equal(header.alg, alg);
+    assert.equal(header.enc, ecdhKwEnc[alg]);
+    assert.equal(header.zip, expectedZip(compressPayload));
+    assert.equal(header.epk.kty, 'EC');
+    assert.equal(header.epk.crv, crv);
+    assert.equal(header.epk.d, undefined);
+    assert.equal(header.kid, kp.publicKey.kid);
+    assert.equal(Buffer.from(parts[1], 'base64url').length,
+                 { A128GCM: 24, A192GCM: 32, A256GCM: 40 }[header.enc]);
+    assert.deepEqual(decrypt(token, kp.secretKey), payload);
+
+    const ck = unwrap(token, kp.secretKey);
+    verboseOutput(header, token, kp.publicKey, ck, kp.secretKey);
+    assert.equal(ck.alg, header.enc);
+    assert.deepEqual(decrypt(token, ck), payload);
+
+    const kp2 = ecKeyGen(crv);
+    assert.throws(() => decrypt(token, kp2.secretKey), /Unable to decrypt/);
+    assert.throws(() => unwrap(token, kp2.secretKey), /Unable to unwrap/);
+}
+
+// ML-KEM Key Agreement with Key Wrapping, frozen under @spinium.com names.
+const mlKemKwAlgs = { 'ML-KEM-512': 'ML-KEM-512+A128KW@spinium.com',
+                      'ML-KEM-768': 'ML-KEM-768+A192KW@spinium.com',
+                      'ML-KEM-1024': 'ML-KEM-1024+A256KW@spinium.com' };
+const mlKemKwBits = { 'ML-KEM-512': 128, 'ML-KEM-768': 192, 'ML-KEM-1024': 256 };
+
+function testMlKemKw(variant, compressPayload) {
+    const alg = mlKemKwAlgs[variant];
+    const kp = mlKemKeyGen(variant);
+    const token = encrypt(alg, kp.publicKey, payload, { compressPayload });
+    const parts = token.split('.');
+    const header = parseHeader(token);
+
+    assert.equal(header.alg, alg);
+    assert.equal(header.enc, 'A256GCM');
+    assert.equal(header.zip, expectedZip(compressPayload));
+    assert.equal(Buffer.from(header.ek, 'base64url').length, mlKemCtLengths[variant]);
+    assert.equal(Buffer.from(parts[1], 'base64url').length, 40);   // AES-KW of a 256-bit CEK
+    assert.equal(header.kid, kp.publicKey.kid);
+    assert.deepEqual(decrypt(token, kp.secretKey), payload);
+
+    const ck = unwrap(token, kp.secretKey);
+    verboseOutput(header, token, kp.publicKey, ck, kp.secretKey);
+    assert.equal(ck.alg, 'A256GCM');
+    assert.deepEqual(decrypt(token, ck), payload);
+    assert.deepEqual(decrypt(encrypt(alg, kp.secretKey, payload), kp.secretKey), payload);
+
+    // Implicit rejection gives a wrong key a wrong shared key, which the key
+    // unwrap then detects.
+    const kp2 = mlKemKeyGen(variant);
+    assert.throws(() => decrypt(token, kp2.secretKey), /Unable to decrypt/);
+    assert.throws(() => unwrap(token, kp2.secretKey), /Unable to unwrap/);
+
+    const headerData = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+    for (const badEk of [ (headerData.ek[0] === 'A' ? 'B' : 'A') + headerData.ek.slice(1),
+                          headerData.ek.slice(0, -4) ]) {
+        const badHeader = Buffer.from(JSON.stringify({ ...headerData, ek: badEk })).toString('base64url');
+        assert.throws(() => decrypt([ badHeader, ...parts.slice(1) ].join('.'), kp.secretKey),
+                      /Unable to decrypt/);
+    }
+    for (const other of mlKemVariants.filter((v) => (v !== variant))) {
+        assert.throws(() => encrypt(alg, mlKemKeyGen(other).publicKey, payload), /Invalid JWK key for ML-KEM/);
+    }
+}
+
+[ true, false, 'auto' ].forEach((compressPayload) => {
+    for (const alg of Object.keys(ecdhKwEnc)) {
+        [ 'P-256', 'P-384', 'P-521' ].forEach((crv) => testEcdhKw(alg, crv, compressPayload));
+    }
+    mlKemVariants.forEach((variant) => testMlKemKw(variant, compressPayload));
+});
+
+// The key wrap key derivation is frozen at draft-ietf-jose-pqc-kem-05
+// semantics: KEK = KMAC256(sharedKey, AlgorithmID || SuppPubInfo,
+// keydatalen, "") with the literal alg as AlgorithmID and the key wrap key
+// length as keydatalen; the KEK wraps the CEK with AES key wrap (RFC 3394).
+// Recompute it from the primitives, independently of jwe.js internals.
+(function mlKemKwKdfIsDraft05() {
+    const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b; };
+    for (const variant of mlKemVariants) {
+        const alg = mlKemKwAlgs[variant];
+        const bits = mlKemKwBits[variant];
+        const kp = mlKemKeyGen(variant);
+        const token = encrypt(alg, kp.publicKey, payload);
+        const header = parseHeader(token);
+        const sharedKey = crypto.decapsulate(crypto.createPrivateKey({ key: kp.secretKey, format: 'jwk' }),
+                                             Buffer.from(header.ek, 'base64url'));
+        const kek = kmac256(sharedKey,
+                            Buffer.concat([ u32(alg.length), Buffer.from(alg, 'ascii'), u32(bits) ]),
+                            bits / 8);
+        const unwrapper = crypto.createDecipheriv('id-aes' + bits + '-wrap', kek,
+                                                  Buffer.from('a6a6a6a6a6a6a6a6', 'hex'));
+        const cek = Buffer.concat([ unwrapper.update(Buffer.from(token.split('.')[1], 'base64url')),
+                                    unwrapper.final() ]);
+        assert.equal(unwrap(token, kp.secretKey).k, cek.toString('base64url'));
+    }
+})();
+
+// Pinned vectors of the frozen ML-KEM key wrap construction: these tokens
+// must decrypt identically forever.
+const mlKemKwPinned = require('./vectors/ml-kem-kw-pinned.json');
+
+(function mlKemKwPinnedVectors() {
+    const v = mlKemKwPinned;
+    assert.deepEqual(decrypt(v.compact, v.mlKemKey), v.payload);
+    assert.equal(parseHeader(v.compact).alg, 'ML-KEM-768+A192KW@spinium.com');
+    assert.deepEqual(decryptJson(v.json, v.mlKemKey), v.payload);
+    assert.deepEqual(decryptJson(v.json, v.a256kwKey), v.payload);
+    assert.deepEqual(unwrapJson(v.json, v.mlKemKey), unwrapJson(v.json, v.a256kwKey));
+    assert.throws(() => decrypt(v.compact, mlKemKeyGen('ML-KEM-768').secretKey), /Unable to decrypt/);
+})();
+
+// JWE JSON Serialization with several recipients of different key types.
+function jsonRecipients() {
+    const rsa = macKeyGen('RS384');
+    const ec = ecKeyGen('P-384');
+    const mk = mlKemKeyGen('ML-KEM-768');
+    const a128kw = { kty: 'oct', alg: 'A128KW', kid: 'a128kw', k: crypto.randomBytes(16).toString('base64url') };
+    const gcmkw = cipherKeyGen('A256GCMKW');
+    return [ { alg: 'A128KW', enc: a128kw, dec: a128kw },
+             { alg: 'A256GCMKW', enc: gcmkw, dec: gcmkw },
+             { alg: 'RSA-OAEP-256', enc: toPublicJwk(rsa), dec: rsa },
+             { alg: 'RSA-OAEP', enc: toPublicJwk(rsa), dec: rsa },
+             { alg: 'ECDH-ES+A256KW', enc: ec.publicKey, dec: ec.secretKey },
+             { alg: 'ML-KEM-768+A192KW@spinium.com', enc: mk.publicKey, dec: mk.secretKey } ];
+}
+
+function jsonProtected(token) {
+    return JSON.parse(Buffer.from(token.protected, 'base64url').toString('utf8'));
+}
+
+function testJson(compressPayload) {
+    const rs = jsonRecipients();
+    const token = encryptJson(rs.map((r) => ({ alg: r.alg, jwk: r.enc })), payload, { compressPayload });
+
+    assert.deepEqual(Object.keys(token).sort(), [ 'ciphertext', 'iv', 'protected', 'recipients', 'tag' ]);
+    const ph = jsonProtected(token);
+    assert.equal(ph.enc, 'A256GCM');
+    assert.equal(ph.zip, expectedZip(compressPayload));
+    assert.deepEqual(Object.keys(ph).sort(), (ph.zip ? [ 'enc', 'zip' ] : [ 'enc' ]));
+    assert.equal(token.recipients.length, rs.length);
+    token.recipients.forEach((r, i) => {
+        assert.deepEqual(Object.keys(r).sort(), [ 'encrypted_key', 'header' ]);
+        assert.equal(r.header.alg, rs[i].alg);
+        assert.equal(r.header.kid, rs[i].enc.kid);
+        assert.equal(r.header.enc, undefined);
+        assert.match(r.encrypted_key, /^[0-9a-zA-Z_-]+$/);
+    });
+    assert.ok(token.recipients[1].header.iv && token.recipients[1].header.tag);
+    assert.equal(token.recipients[4].header.epk.crv, 'P-384');
+    assert.equal(Buffer.from(token.recipients[5].header.ek, 'base64url').length, 1088);
+
+    // Every recipient key decrypts and unwraps the same CEK, from the object
+    // as well as from its JSON text.
+    const ck = unwrapJson(token, rs[0].dec);
+    assert.equal(ck.alg, 'A256GCM');
+    for (const r of rs) {
+        assert.deepEqual(decryptJson(token, r.dec), payload);
+        assert.deepEqual(decryptJson(JSON.stringify(token), r.dec), payload);
+        assert.deepEqual(decryptJson(' \n' + JSON.stringify(token, null, 2), r.dec), payload);
+        assert.deepEqual(unwrapJson(token, r.dec), ck);
+    }
+    assert.deepEqual(decryptJson(token, ck), payload);
+
+    // The kid only orders the recipients to try: a relabelled key works.
+    assert.deepEqual(decryptJson(token, { ...rs[0].dec, kid: 'elsewhere' }), payload);
+    const { kid, ...kidless } = rs[4].dec;
+    assert.deepEqual(decryptJson(token, kidless), payload);
+
+    // Keys that are not recipients fail.
+    assert.throws(() => decryptJson(token, ecKeyGen('P-384').secretKey), /Unable to decrypt JWE token/);
+    assert.throws(() => decryptJson(token, mlKemKeyGen('ML-KEM-768').secretKey), /Unable to decrypt JWE token/);
+    assert.throws(() => decryptJson(token, cipherKeyGen('A128KW')), /Unable to decrypt JWE token/);
+    assert.throws(() => unwrapJson(token, ecKeyGen('P-384').secretKey), /Unable to unwrap/);
+
+    // decrypt and unwrap take compact tokens only, and the JSON functions
+    // JSON tokens only.
+    for (const t of [ token, JSON.stringify(token) ]) {
+        assert.throws(() => decrypt(t, rs[0].dec), /Invalid JWE token/);
+        assert.throws(() => unwrap(t, rs[0].dec), /Invalid JWE token/);
+    }
+    const compact = encrypt('A128KW', rs[0].enc, payload);
+    assert.throws(() => decryptJson(compact, rs[0].dec), /Invalid JWE token/);
+    assert.throws(() => unwrapJson(compact, rs[0].dec), /Invalid JWE token/);
+}
+
+[ true, false, 'auto' ].forEach((compressPayload) => testJson(compressPayload));
+
+(function jsonSingleRecipientAndExtendedReturn() {
+    const k = cipherKeyGen('A256GCMKW');
+    const token = encryptJson([ { alg: 'A256GCMKW', jwk: k } ], payload);
+    assert.equal(token.recipients.length, 1);
+    assert.deepEqual(decryptJson(token, k), payload);
+
+    const r = encryptJson([ { alg: 'A256GCMKW', jwk: k } ], payload, { extendedReturn: true });
+    assert.equal(typeof r.token, 'object');
+    assert.equal(r.contentEncryptionKey.alg, 'A256GCM');
+    assert.deepEqual(decryptJson(r.token, r.contentEncryptionKey), payload);
+    assert.equal(unwrapJson(r.token, k).k, r.contentEncryptionKey.k);
+})();
+
+(function encryptJsonRejectsBadInput() {
+    const k = cipherKeyGen('A256GCMKW');
+    const ok = { alg: 'A256GCMKW', jwk: k };
+    for (const bad of [ undefined, null, [], {}, 'A256GCMKW', ok ]) {
+        assert.throws(() => encryptJson(bad, payload), /Invalid recipients/);
+    }
+    for (const bad of [ null, 'x', [ ok ] ]) {
+        assert.throws(() => encryptJson([ ok, bad ], payload), /Invalid recipient/);
+    }
+    assert.throws(() => encryptJson([ { ...ok, kid: 'x' } ], payload), /Unknown recipient member: kid/);
+    assert.throws(() => encryptJson([ { alg: 'A512KW', jwk: k } ], payload), /Invalid encryption algorithm/);
+    assert.throws(() => encryptJson([ { alg: 'ECDH-ES+A256KW', jwk: k } ], payload), /Invalid JWK key for ECDH/);
+    // Direct modes cannot share a CEK, and RSA1_5 is not offered here.
+    const ec = ecKeyGen('P-256');
+    const mk = mlKemKeyGen('ML-KEM-512');
+    const rsa = macKeyGen('RS256');
+    for (const r of [ { alg: 'dir', jwk: { kty: 'oct', k: crypto.randomBytes(32).toString('base64url') } },
+                      { alg: 'ECDH-ES', jwk: ec.publicKey },
+                      { alg: 'ML-KEM-512@spinium.com', jwk: mk.publicKey },
+                      { alg: 'RSA1_5', jwk: toPublicJwk(rsa) } ]) {
+        assert.throws(() => encryptJson([ ok, r ], payload),
+                      /Invalid encryption algorithm for JSON serialization/);
+    }
+    assert.throws(() => encryptJson([ ok ], payload, 'nope'), /Invalid options/);
+    assert.throws(() => encryptJson([ ok ], payload, { unknown: 1 }), /Unknown option/);
+    assert.throws(() => encryptJson([ ok ], undefined), /Invalid input data/);
+})();
+
+// Every compact token is also a flattened JSON token whose header is all
+// protected; this covers the direct modes in the JSON serialization.
+(function compactAsFlattenedJson() {
+    const dirKey = { kty: 'oct', k: crypto.randomBytes(24).toString('base64url') };
+    const ec = ecKeyGen('P-521');
+    const mk = mlKemKeyGen('ML-KEM-1024');
+    const gcm = cipherKeyGen('A128GCMKW');
+    for (const [ alg, ek, dk ] of [ [ 'dir', dirKey, dirKey ],
+                                    [ 'ECDH-ES', ec.publicKey, ec.secretKey ],
+                                    [ 'ECDH-ES+A192KW', ec.publicKey, ec.secretKey ],
+                                    [ 'ML-KEM-1024@spinium.com', mk.publicKey, mk.secretKey ],
+                                    [ 'ML-KEM-1024+A256KW@spinium.com', mk.publicKey, mk.secretKey ],
+                                    [ 'A128GCMKW', gcm, gcm ] ]) {
+        for (const compressPayload of [ false, true ]) {
+            const t = encrypt(alg, ek, payload, { compressPayload }).split('.');
+            const flat = { protected: t[0], iv: t[2], ciphertext: t[3], tag: t[4] };
+            if (t[1] !== '') {
+                flat.encrypted_key = t[1];
+            }
+            assert.deepEqual(decryptJson(flat, dk), payload);
+            assert.deepEqual(unwrapJson(flat, dk).alg, parseHeader(t.join('.')).enc);
+            // Two recipients with a direct mode are not a valid token.
+            const two = { protected: t[0], iv: t[2], ciphertext: t[3], tag: t[4],
+                          recipients: [ { encrypted_key: t[1] },
+                                        { header: { 'x-other': 1 }, encrypted_key: 'AAAA' } ] };
+            if ([ 'dir', 'ECDH-ES', 'ML-KEM-1024@spinium.com' ].includes(alg)) {
+                assert.throws(() => decryptJson(two, dk), /Invalid JWE token/);
+            } else {
+                assert.deepEqual(decryptJson(two, dk), payload);
+            }
+        }
+    }
+})();
+
+// Structure of a JSON token: RFC 7516 section 7.2.
+(function jsonStructureIsChecked() {
+    const k1 = cipherKeyGen('A256KW');
+    const k2 = cipherKeyGen('A256KW');
+    const base = encryptJson([ { alg: 'A256KW', jwk: k1 }, { alg: 'A256KW', jwk: k2 } ],
+                             'x'.repeat(1000), { compressPayload: true });
+    const clone = () => JSON.parse(JSON.stringify(base));
+    const flip = (s) => ((s[0] === 'A' ? 'B' : 'A') + s.slice(1));
+    assert.equal(decryptJson(base, k1), 'x'.repeat(1000));
+
+    // Content and protected header are authenticated.
+    for (const m of [ 'iv', 'ciphertext', 'tag' ]) {
+        const t = clone();
+        t[m] = flip(t[m]);
+        assert.throws(() => decryptJson(t, k1), /Unable to decrypt JWE token/);
+    }
+    {
+        const t = clone();
+        t.protected = Buffer.from(JSON.stringify({ enc: 'A256GCM' })).toString('base64url');
+        assert.throws(() => decryptJson(t, k1), /Unable to decrypt JWE token/);
+    }
+    // Per-recipient headers are not; changing one only affects that recipient.
+    {
+        const t = clone();
+        t.recipients[0].header.alg = 'A128KW';
+        assert.throws(() => decryptJson(t, k1), /Unable to decrypt JWE token/);
+        assert.equal(decryptJson(t, k2), 'x'.repeat(1000));
+        t.recipients[0].header.kid = k2.kid;     // kid is a hint only
+        t.recipients[1].header.kid = k1.kid;
+        assert.equal(decryptJson(t, k2), 'x'.repeat(1000));
+    }
+    // Unknown members are ignored (RFC 7516 section 7.2.1).
+    assert.equal(decryptJson({ ...clone(), extra: { a: 1 } }, k2), 'x'.repeat(1000));
+
+    const invalid = [
+        (t) => { t.recipients = []; },
+        (t) => { t.recipients = {}; },
+        (t) => { t.recipients[1] = 'x'; },
+        (t) => { t.recipients[1].header = []; },
+        (t) => { t.recipients[1].encrypted_key = 'not base64url!'; },
+        (t) => { t.header = { alg: 'A256KW' }; },
+        (t) => { t.encrypted_key = 'AAAA'; },
+        (t) => { delete t.iv; },
+        (t) => { t.tag = 42; },
+        (t) => { t.protected = null; },
+        (t) => { t.aad = '***'; },
+        (t) => { t.unprotected = [ 1 ]; }
+    ];
+    for (const mutate of invalid) {
+        const t = clone();
+        mutate(t);
+        assert.throws(() => decryptJson(t, k1), /Invalid JWE token/);
+        assert.throws(() => unwrapJson(t, k1), /Invalid JWE token/);
+    }
+    const badHeader = [
+        // zip outside the protected header, a duplicated parameter, crit,
+        // a protected header that is not an object.
+        (t) => { t.unprotected = { zip: 'DEF' }; },
+        (t) => { t.recipients[0].header.zip = 'DEF'; },
+        (t) => { t.recipients[0].header.enc = 'A256GCM'; },
+        (t) => { t.unprotected = { kid: 'dup' }; },
+        (t) => { t.recipients[1].header.crit = [ 'exp' ]; },
+        (t) => { t.unprotected = { crit: [] }; },
+        (t) => { t.protected = Buffer.from('[1]').toString('base64url'); },
+        (t) => { t.protected = 'bm90IGpzb24'; }
+    ];
+    for (const mutate of badHeader) {
+        const t = clone();
+        mutate(t);
+        assert.throws(() => decryptJson(t, k1), /Invalid JWE header/);
+    }
+    for (const bad of [ '{', '{}', '{"recipients": 1}', [ base ] ]) {
+        assert.throws(() => decryptJson(bad, k1), /Invalid JWE/);
+    }
+    // Decompression is bounded for JSON tokens too.
+    const length = JSON.stringify('x'.repeat(1000)).length;
+    assert.equal(decryptJson(base, k1, { maxDecompressedLength: length }), 'x'.repeat(1000));
+    assert.throws(() => decryptJson(base, k1, { maxDecompressedLength: length - 1 }), /Unable to decrypt JWE token/);
+})();
+
+// A token without a protected header, built by hand: the AAD is then empty
+// or just "." and the external AAD (RFC 7516 section 5.1 step 14). enc,
+// now unprotected, must still name a content encryption algorithm, and zip
+// is rejected outside the protected header instead of being ignored.
+(function jsonWithoutProtectedHeader() {
+    const key = crypto.randomBytes(32);
+    const dk = { kty: 'oct', k: key.toString('base64url') };
+    const make = (enc, aad) => {
+        const iv = crypto.randomBytes(12);
+        const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+        if (aad !== undefined) {
+            cipher.setAAD(Buffer.from('.' + aad, 'ascii'));
+        }
+        const ciphertext = Buffer.concat([ cipher.update(JSON.stringify(payload)), cipher.final() ]);
+        const t = { unprotected: { enc },
+                    header: { alg: 'dir' },
+                    iv: iv.toString('base64url'),
+                    ciphertext: ciphertext.toString('base64url'),
+                    tag: cipher.getAuthTag().toString('base64url') };
+        if (aad !== undefined) {
+            t.aad = aad;
+        }
+        return t;
+    };
+    assert.deepEqual(decryptJson(make('A256GCM'), dk), payload);
+    assert.deepEqual(decryptJson(make('A256GCM', 'ZXh0ZXJuYWw'), dk), payload);
+    const noAad = make('A256GCM', 'ZXh0ZXJuYWw');
+    delete noAad.aad;
+    assert.throws(() => decryptJson(noAad, dk), /Unable to decrypt JWE token/);
+    assert.throws(() => decryptJson(make('A256GCMKW'), dk), /Unable to decrypt JWE token/);
+    const zipped = make('A256GCM');
+    zipped.unprotected.zip = 'DEF';
+    assert.throws(() => decryptJson(zipped, dk), /Invalid JWE header/);
+    const zippedHere = make('A256GCM');
+    zippedHere.header.zip = 'DEF';
+    assert.throws(() => decryptJson(zippedHere, dk), /Invalid JWE header/);
+})();
+
+// The number of recipients is bounded (default 64), since each may cost a
+// private-key operation.
+(function jsonRecipientsAreBounded() {
+    const k = cipherKeyGen('A128KW');
+    const make = (n) => encryptJson(Array.from({ length: n }, () => ({ alg: 'A128KW', jwk: k })), payload);
+    const t64 = make(64);
+    const t65 = make(65);
+    assert.deepEqual(decryptJson(t64, k), payload);
+    assert.equal(unwrapJson(t64, k).alg, 'A256GCM');
+    assert.throws(() => decryptJson(t65, k), /Too many JWE recipients/);
+    assert.throws(() => unwrapJson(t65, k), /Too many JWE recipients/);
+    assert.deepEqual(decryptJson(t65, k, { maxRecipients: 65 }), payload);
+    assert.equal(unwrapJson(t65, k, { maxRecipients: 65 }).alg, 'A256GCM');
+    assert.throws(() => decryptJson(t64, k, { maxRecipients: 63 }), /Too many JWE recipients/);
+    for (const bad of [ 0, -1, 1.5, '10', Infinity, NaN, true ]) {
+        assert.throws(() => decryptJson(t64, k, { maxRecipients: bad }), /Invalid maxRecipients option/);
+    }
+    // unwrapJson inflates nothing, so it takes only maxRecipients.
+    assert.throws(() => unwrapJson(t64, k, { maxDecompressedLength: 1 }), /Unknown option/);
+    assert.throws(() => unwrapJson(t64, k, 'nope'), /Invalid options/);
+    // decrypt (compact) has no use for maxRecipients.
+    assert.throws(() => decrypt(encrypt('A128KW', k, payload), k, { maxRecipients: 1 }), /Unknown option/);
+})();
+
+// Tokens from an independent implementation (panva jose): JSON general and
+// flattened syntax with shared unprotected headers, external AAD, apu/apv,
+// alg in the protected header, and compact ECDH-ES+A*KW.
+const joseVectors = require('./vectors/jose-interop.json');
+
+(function joseInteropVectors() {
+    for (const v of joseVectors.vectors) {
+        for (const k of v.keys) {
+            const fn = (typeof v.token === 'string') ? decrypt : decryptJson;
+            assert.deepEqual(fn(v.token, joseVectors.keys[k]), joseVectors.payload, v.name + ' / ' + k);
+        }
+    }
+})();
+
 // Asynchronous API. Round-trips every key management mode and checks
 // sync/async interop in both directions.
 async function testAsyncMode(alg, encKey, decKey, compressPayload) {
@@ -464,7 +897,68 @@ async function testAsyncMode(alg, encKey, decKey, compressPayload) {
         for (const variant of mlKemVariants) {
             const kp = mlKemKeyGen(variant);
             await testAsyncMode(variant + '@spinium.com', kp.publicKey, kp.secretKey, compressPayload);
+            await testAsyncMode(mlKemKwAlgs[variant], kp.publicKey, kp.secretKey, compressPayload);
         }
+        for (const [ alg, crv ] of [ [ 'ECDH-ES+A128KW', 'P-256' ],
+                                     [ 'ECDH-ES+A192KW', 'P-384' ],
+                                     [ 'ECDH-ES+A256KW', 'P-521' ] ]) {
+            const k = ecKeyGen(crv);
+            await testAsyncMode(alg, k.publicKey, k.secretKey, compressPayload);
+        }
+    }
+
+    // JSON serialization asynchronously, and sync/async interop.
+    for (const compressPayload of [ true, false, 'auto' ]) {
+        const rs = jsonRecipients();
+        const p = encryptJsonAsync(rs.map((r) => ({ alg: r.alg, jwk: r.enc })), payload, { compressPayload });
+        assert.ok(p instanceof Promise);
+        const token = await p;
+        assert.equal(jsonProtected(token).zip, expectedZip(compressPayload));
+        const ck = await unwrapJsonAsync(token, rs[0].dec);
+        for (const r of rs) {
+            assert.deepEqual(await decryptJsonAsync(token, r.dec), payload);
+            assert.deepEqual(decryptJson(token, r.dec), payload);
+            assert.deepEqual(await unwrapJsonAsync(JSON.stringify(token), r.dec), ck);
+        }
+        const syncToken = encryptJson(rs.map((r) => ({ alg: r.alg, jwk: r.enc })), payload, { compressPayload });
+        for (const r of rs) {
+            assert.deepEqual(await decryptJsonAsync(syncToken, r.dec), payload);
+        }
+        await assert.rejects(decryptJsonAsync(token, ecKeyGen('P-384').secretKey), /Unable to decrypt JWE token/);
+        await assert.rejects(unwrapJsonAsync(token, mlKemKeyGen('ML-KEM-768').secretKey), /Unable to unwrap/);
+        await assert.rejects(decryptAsync(token, rs[0].dec), /Invalid JWE token/);
+        await assert.rejects(unwrapAsync(token, rs[0].dec), /Invalid JWE token/);
+    }
+    {
+        const k = cipherKeyGen('A256GCMKW');
+        const r = await encryptJsonAsync([ { alg: 'A256GCMKW', jwk: k } ], payload, { extendedReturn: true });
+        assert.equal(typeof r.token, 'object');
+        assert.deepEqual(await decryptJsonAsync(r.token, r.contentEncryptionKey), payload);
+        const big = 'a'.repeat(100000);
+        const bigLength = JSON.stringify(big).length;
+        const t = await encryptJsonAsync([ { alg: 'A256GCMKW', jwk: k } ], big, { compressPayload: true });
+        assert.equal(await decryptJsonAsync(t, k, { maxDecompressedLength: bigLength }), big);
+        await assert.rejects(decryptJsonAsync(t, k, { maxDecompressedLength: bigLength - 1 }),
+                             /Unable to decrypt JWE token/);
+        await assert.rejects(decryptJsonAsync(t, k, { maxRecipients: 0 }), /Invalid maxRecipients option/);
+        await assert.rejects(encryptJsonAsync([], payload), /Invalid recipients/);
+        await assert.rejects(encryptJsonAsync([ { alg: 'dir', jwk: k } ], payload),
+                             /Invalid encryption algorithm/);
+        await assert.rejects(decryptJsonAsync('{', k), /Invalid JWE token/);
+        await assert.rejects(unwrapJsonAsync('{', k), /Invalid JWE token/);
+        await assert.rejects(unwrapJsonAsync(t, k, { maxDecompressedLength: 1 }), /Unknown option/);
+    }
+    for (const v of joseVectors.vectors) {
+        for (const k of v.keys) {
+            const fn = (typeof v.token === 'string') ? decryptAsync : decryptJsonAsync;
+            assert.deepEqual(await fn(v.token, joseVectors.keys[k]), joseVectors.payload);
+        }
+    }
+    {
+        const v = mlKemKwPinned;
+        assert.deepEqual(await decryptAsync(v.compact, v.mlKemKey), v.payload);
+        assert.deepEqual(await decryptJsonAsync(v.json, v.mlKemKey), v.payload);
+        assert.deepEqual(await unwrapJsonAsync(v.json, v.mlKemKey), unwrapJson(v.json, v.a256kwKey));
     }
 
     // Pinned ML-KEM decrypt vector. The construction for the @spinium.com

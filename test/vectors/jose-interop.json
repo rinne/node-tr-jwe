@@ -1,0 +1,203 @@
+{
+  "source": "Generated with panva jose 6.2.19; every listed key decrypts its token to the payload.",
+  "payload": {
+    "kukkuu": "reset",
+    "n": 42,
+    "list": [
+      1,
+      2,
+      3
+    ],
+    "s": "äö€"
+  },
+  "keys": {
+    "a128kw": {
+      "kty": "oct",
+      "alg": "A128KW",
+      "kid": "k-a128kw",
+      "k": "ONc76SNsnLMSu5oVmkVOWw"
+    },
+    "a256gcmkw": {
+      "kty": "oct",
+      "alg": "A256GCMKW",
+      "kid": "k-a256gcmkw",
+      "k": "HpX5ATQn07g-BpyCzssLsaUghn1-8md8XjJNuIggK9s"
+    },
+    "rsa": {
+      "kty": "RSA",
+      "n": "2ko7zhpcpK6oiMfZt_bFJRBSZ3YkNbA826jwED-AueNG4BzLaULKajUTe9pAYrJDRBNfIQhv-O-m_f4n4W9mhWi5bEReDpq2DJFhX3GHExe_UY2S9gl3nM7RPedsVN2_10FkyVa3KkTEuc8ZJ0LjyLOTKtzSWQPlq2q_ZQm5A4Tm2Z8wBZHx54Etw7KfXUa5igBIPRtQsXJjl8c1lkY3A5sifKFXmO3BqBLBC8FvSMW5eQsLGFU0gL69hXkhOAzqmnhis6yLeys0IearwqJCNAv14_ImHZQoSRWOCbyMiSEMl5nItMkrhFot8Vw3b9CuiqF8GIJPw2vLtgQ9Tbkx0Q",
+      "e": "AQAB",
+      "d": "BbJMu7zr4H9PVhxzBc46iFRT9i-606zY9bmDpETn-NHhylzuAP31ds6SRtfj-L9iqn7f62aDN4mXf8bXZxZnZEFen2DsXHC0ogDUO--kQP8MZtYtON734F90TeuBY_iSdk1WUjvBVWjMgnXRV_kypQzsoQB4u8pyfqXvPzWA_sK3hfJuW1HC7rtSCgb_4ocuJJkv8L1enbrwPERjQuWkpdDbwlLIQx3Kj_yCXyFMgAVtsuQYXTzyOHh5ZDyvEJbCFZj2qSOMqWHbv60pbjRwGxi6N7nRKMQQxG86__kqO7eXVIWt0aeYIqhPrxb2S3XEGxLua9-Wr0H40u_vjFgEfQ",
+      "p": "7V_3Hn4YWmwE0JDAyUu7aeUl6IeWTGXekKQ5dZiljnVO8BxdHxkW3qVrtop-fsVPfFATf_i4xX2cmTzfdZ9SKPao8UjFHcbJqdWAuptde1ZEyH_QvaqchB14Z5CTPcLaLbDC_fUJMXgsgZMaKaLX8MiQGN8Oo_x3nWA1j9PqKwU",
+      "q": "62rrWBsfSyTHpyENKr_Ew8u4zRC-evGSG5fQuuVuIf6ZMuj_iiF0XeXwhUOHLTzu49yyDRNdfzppv-NAcyljzOzjIB9357VtAk3CPqK93Q1UBZ6Asz37faBU5jpEyBM0Q-Kb6hh9Nf8WwfmluXbkrGsh5CIP2_-8csFRUWooHV0",
+      "dp": "hZu2ZJtk6cBTFXHkkWjnHDu2kqN-nZHZLGDDVsWMqhqtS8krQQ3GKZvCfQSHHqPAkaAg2a8NkVuagUYaIQKEJDpx7R2glZoGeGmMA3zfqURtgs0umRMm9dYAp4pg1iqO05jiqD775bRWmLhLyZO3J_g740Pp4bOBQDue6k3FSGE",
+      "dq": "HT5Z38b2uzHlbzhm11GdEqli2m5jCwipGq5gKmdHqAdlZnKVE8aWGvfuSc-aoh74meuXXpJyQdSywDhtkCCrGhCvIhVmoqzhzrB0Ga3Dogr-zffjiuB_NhrNkQ_Z7XSdQHWM4qaKH0QBwrTNRl2jiFuCiUFF8REyiprDDDcApq0",
+      "qi": "I3icRjqX4AWEfYFRTc_WdmKOSyMXZQNq4Tj1TlqNy8wVj-2HYZB3bxHCgx0CrPAmaaroT_uV8ObWFL2JYc2l0ofGxk17QCWwVNIZ1CQvyeFb83BARsajQ6sqMi22ojCxAV3QV-epLGQ8PZFQfq2LnI-CueAHbN_wOdCf0qALBnA",
+      "kid": "k-rsa"
+    },
+    "p256": {
+      "kty": "EC",
+      "x": "5oLI1UMc0X1X6dgcFw8yct27GyP_WCe4T6qPJnDkkPE",
+      "y": "8ZsL-u5fbsSkhh4cQICyzxunQ5Ch1YehyRDmiuxY3lw",
+      "crv": "P-256",
+      "d": "Sp-HY8SXWENJBAehTC3gVU3J5Xx2RJ222eZsQsupe24",
+      "kid": "k-p256"
+    },
+    "p384": {
+      "kty": "EC",
+      "x": "2n84b2JmS0q5owf7df4R4H2f-SVSyVcojDv37u37pQNvpgERQjs0hdhvS3tg4T7Y",
+      "y": "DBTlVW-Oql4geO5WgBQTIbbLOjwUY4CmqG31AVePUgTxFTvZY1V5Xo_wxsltTy_Z",
+      "crv": "P-384",
+      "d": "uMUKHVtoHDsxFbopYe30Gi0EFlF3k6NOCMDoj0vRg8onQpPR_6iePoXFP9i9p2v_",
+      "kid": "k-p384"
+    },
+    "p521": {
+      "kty": "EC",
+      "x": "Ad6d76hD8SmztADfFcDPpFTIQTfnpNqWK3oWTKfTSsLpseNJ488jzY_0GLrRQKnewwqnUyOCv0LgDUPAz0QZ8Qhg",
+      "y": "AHQyaz3-ONQlpoIxH9p11bpCzTqJNyQWL25HxH5Paxwrl0mfOoBWvkyoxFwYLz7iisqZD4kmiuddmFlO3ui5cjRN",
+      "crv": "P-521",
+      "d": "AZ0fpfB9aD9TZog1JxZVYI6Iw0lLoEzv5Xx7clPwhZbMjC7QxVqdiUvl-bDIiyDiMp5yyZ4dh-QmtSm5jfa52I-N",
+      "kid": "k-p521"
+    }
+  },
+  "vectors": [
+    {
+      "name": "general, 5 recipients, enc A128GCM, shared unprotected header, aad",
+      "token": {
+        "ciphertext": "OBUSVQYBgDgVJxcNHWtyFje7Fwomfu1iBlHD6IPnuFkQi7CWA0bZr0HyhdYDvujy38GhPQZQ",
+        "iv": "2ZawPOPTNTrk3qiQ",
+        "tag": "RZu6xeMcOVlkzKcezSVn4w",
+        "aad": "ZXh0ZXJuYWwgYWFk",
+        "protected": "eyJlbmMiOiJBMTI4R0NNIiwiY3R5IjoianNvbiJ9",
+        "unprotected": {
+          "x-shared": "yes"
+        },
+        "recipients": [
+          {
+            "encrypted_key": "2T1sczxpTzCsrgDcak8YaQQpq64aqV9k",
+            "header": {
+              "alg": "A128KW",
+              "kid": "k-a128kw"
+            }
+          },
+          {
+            "encrypted_key": "T_yKEzJam3OXty7fZzlodg",
+            "header": {
+              "alg": "A256GCMKW",
+              "kid": "k-a256gcmkw",
+              "iv": "J8qXjPDSCOIFRmPt",
+              "tag": "9_mstuwpvuR1toR3jlDzvg"
+            }
+          },
+          {
+            "encrypted_key": "OlCeqjxE1lDKuOQ2S_Q1r_YvO7ggus0mAp2yB1DpAnoMOne0oJvwt8hOFbY6LEbVmrPNmGvaWLlUxR2B3yOwER-eArFQck4W_M6fsDDuuGNnmd-zTPWBbNknv_zOqiLzoRBW8Oquts1fB1Ud_qrtmFfF0woyj3JWUzMq1pTvtDruTuizCTKYZILxrfolzeDvYiFWVEJVSTHDatL94QaHONr6fcHj-lNzsylYvoU3GqGh2ZrlvKqBVeVwYqIo2shm_gvYc57UVmDbWOn_sSB382bW8U5YEYuhLKoooVE0YbpFua1eRlZm5m0VZjTYvgbVJRYJGe40HRiHc19iIdP2ng",
+            "header": {
+              "alg": "RSA-OAEP-256",
+              "kid": "k-rsa"
+            }
+          },
+          {
+            "encrypted_key": "bD61eeIuh9fYmpm8vr74L2LqxL1S6Ydf",
+            "header": {
+              "alg": "ECDH-ES+A128KW",
+              "kid": "k-p256",
+              "epk": {
+                "x": "y1GJa2kVDpwmSY6nRkfouD3QLPIHZsc1KPBfel2u3XY",
+                "crv": "P-256",
+                "kty": "EC",
+                "y": "_iqodCB-aXnpHcGrhnbr99a4MWiuJVpM_bBB4nr2AZo"
+              }
+            }
+          },
+          {
+            "encrypted_key": "txp8VWOXqMmTb7Rp9BadtBMJWWuTFQx8",
+            "header": {
+              "alg": "ECDH-ES+A256KW",
+              "epk": {
+                "x": "AOC27EoCbZ40FklvcltaKKQhnVObyOFBvrqpBaiDfxbxkolhAPh8P6R5zOuGDPYT7oPBi33yPRnqdRqtvkdIpcAS",
+                "crv": "P-521",
+                "kty": "EC",
+                "y": "AJsTsQZC0kNibR4t-lEzpwaqHTYK0FJYhL_1SjCOvNEAuwieL0Ofv4cyn-5d4l9TA4FSk7lvar4sG8oMAsxTRdOI"
+              }
+            }
+          }
+        ]
+      },
+      "keys": [
+        "a128kw",
+        "a256gcmkw",
+        "rsa",
+        "p256",
+        "p521"
+      ]
+    },
+    {
+      "name": "general, 1 recipient, alg in the protected header, no kid",
+      "token": {
+        "ciphertext": "1-o8yxiE1QKt_1ZUgyBK-7RotJ_MPRVFQzNEWW4c89s9TZmyON2FSYtP6qUx8o7Fcv5ZHYrr",
+        "iv": "pSRgltwNKOiaQJbv",
+        "tag": "zcoVkxvdq1XNIiaOxQYxzw",
+        "protected": "eyJlbmMiOiJBMjU2R0NNIiwiYWxnIjoiUlNBLU9BRVAifQ",
+        "recipients": [
+          {
+            "encrypted_key": "rGh56euMuhdvuL7tnxkHIBPS9a84fNctpVHmhEDAi7pM43hS4VE5tI-cfmNVBVp-SWGn8CpHcFKzXFUvD3PTRjNBsf_Do5PjIDtcPTdIyg_FRmSGpuCy49QBcdZ96X5DuZECAq95Qfd5VnXlx3BDA1DiEH9TEk7_D7a68ft2xiXLpqYYZnD-6pUAUN-9QyEk1Fk8vqJtF62aBMNCI2oHWHEo8dgn3onQ36ldyxbgWAdolWMhIANJJg-B4ahhnZBMwuzkd1MEMo_L9Ab3kvypBYf_0s8t7w4KIapdVvfz4XCCwkhi-dW3DLruoQ_-ll8gXVryazOAX02DjopoOhRFlA"
+          }
+        ]
+      },
+      "keys": [
+        "rsa"
+      ]
+    },
+    {
+      "name": "flattened, direct ECDH-ES with apu/apv",
+      "token": {
+        "ciphertext": "wnH4A0HcweUPnZQ85O3Kuks4d2qvQKFW1O7fJBBJoU-9K1F-etfo2V-OR-8bWdNZ541I7vsB",
+        "iv": "VUk6H-fQFTDJFG4f",
+        "tag": "Ogbe1iiq1DHwX6uWPE2M_Q",
+        "protected": "eyJhbGciOiJFQ0RILUVTIiwiZW5jIjoiQTI1NkdDTSIsImVwayI6eyJ4IjoianM0THZrV2k5MGpGTGliYm9RZjBaUWVDSmJjR2dnTUREZkxuVTJ0VnBjbXZRd3J6V2N3V0R2VWJiZEQxUXplaCIsImNydiI6IlAtMzg0Iiwia3R5IjoiRUMiLCJ5IjoiVkhVWWtSaHZtWVZ1cHNBSmh2ZjVYckJJSDJMYlRoVnlNNXJHakxJY2JMSHdqY1pod3p4WjlMemhyRUQwdWg1SyJ9LCJhcHUiOiJRV3hwWTJVIiwiYXB2IjoiUW05aSJ9"
+      },
+      "keys": [
+        "p384"
+      ]
+    },
+    {
+      "name": "flattened, A256GCMKW in the per-recipient header, aad",
+      "token": {
+        "ciphertext": "HxwLIaHASN7SWvB_l2hvAFlH76AXduVDLvCBAIK5wyAt7rX4N4mQYvlg72h8vGkXkdvN-D0K",
+        "iv": "Omm1RKDNdOHi18Wr",
+        "tag": "F_hLlouFkRkNCXnQgqjG7A",
+        "encrypted_key": "lj68hMljrBH-Oxg2wa5qQqLgif-01W8o",
+        "aad": "bW9yZSBhYWQ",
+        "protected": "eyJlbmMiOiJBMTkyR0NNIiwiaXYiOiJpTkpIZHNXeUFvVG9VeHU3IiwidGFnIjoiaGdjVWl3Sjl3a1hXbUlhR0M1VVpCQSJ9",
+        "header": {
+          "alg": "A256GCMKW",
+          "kid": "k-a256gcmkw"
+        }
+      },
+      "keys": [
+        "a256gcmkw"
+      ]
+    },
+    {
+      "name": "compact ECDH-ES+A128KW",
+      "token": "eyJhbGciOiJFQ0RILUVTK0ExMjhLVyIsImVuYyI6IkEyNTZHQ00iLCJlcGsiOnsieCI6InpQanp1dTdIVmJOR05ELUUyV3otOHZnQl9qX29tNUF2VlhRMzRHcmFoMHMiLCJjcnYiOiJQLTI1NiIsImt0eSI6IkVDIiwieSI6Ii13YzNmZmZIRjZBRnk5WWpOMXBVUUc5b0s2YVhyWFBuX2xjbnpOcmV6SzQifX0.lH6TlFxiOtwaJ2ikS105YeNEto40max72a9kt7At6X2PFCk6WEn9IA.1oevrwhiiKcOPbOO.qNUZVmUVo2Ahj7l1YsOxCQ7Ree8b3JrkfctZZbVNmHI9JsxCXUwzh7HxOQhsa4rc_pkjg8Yv.ZLVVWtetwsSyEzUwZrUYVQ",
+      "keys": [
+        "p256"
+      ]
+    },
+    {
+      "name": "compact ECDH-ES+A192KW",
+      "token": "eyJhbGciOiJFQ0RILUVTK0ExOTJLVyIsImVuYyI6IkEyNTZHQ00iLCJlcGsiOnsieCI6IkNVN3RGVDFEYkE2YXo2czFDM3d1SmlEdkszXzJSQ0xLOU9VT053dlZjekJ1TDI0bWJtTE5YVUpod01ta3pJUmciLCJjcnYiOiJQLTM4NCIsImt0eSI6IkVDIiwieSI6Ik5QbjZjZU00QkdIS05Hc25rcGNPS3pWeXJOWXJLZDliTUFNaWlNWHFXN2tSNWpVS0h2ZTN0VUlkLXBMTTR4bm4ifX0.FEw1kAsx44ATezN0k2dYAq6LKOS1tbJa9UibnA_RIH9VRokM9Pl6NQ.6esK8mvJo0PCzamc.vCQcjdghWwNqwd-Q4CW4juVs4KIC5eo0gOdygvyH5Mjsfu7dsQMSVon4r9k5w4iYwRAGiblv.l9fwS08iPeQ5RmFePvn4KQ",
+      "keys": [
+        "p384"
+      ]
+    },
+    {
+      "name": "compact ECDH-ES+A256KW",
+      "token": "eyJhbGciOiJFQ0RILUVTK0EyNTZLVyIsImVuYyI6IkEyNTZHQ00iLCJlcGsiOnsieCI6IkFid0dPa2ZPWWRVdkNXSl9oXzRqRllTTTI0T3pLRGlTMGdKQXhKdDl3dmVDQ3NKQXpSS1Z0ZTM4TkNLeEliQmIxQXM0UF9mSUZ4VVQ2blVBMXNDZ054djciLCJjcnYiOiJQLTUyMSIsImt0eSI6IkVDIiwieSI6IkFMdlU2dWhpY1FpaVVYQTBsWUdCcGNDVmdlc18zS25ULUEtYlV4TmlXZXJFOEwyYUVtUURHaDF1cVU0UE9Zd05pVEZRbUVsZ0dOUjNEcUg3WVBOVkJtamEifX0.jzNXzpZ3QhG_c-pFHiCjS33HYpPbGK8JO6MudtoXmVBqxjeBvaLuqg.Vz_ISxiLl1SjJFzE.aItgkJwPpFWRJiYI1lO3eZ-AWGghj5I_XTmRhsY2dPZ6KaUFYQz7oP7R_Dzg__9up8tndTuT.bU_RO822zSWxfaw7YU2rdw",
+      "keys": [
+        "p521"
+      ]
+    }
+  ]
+}

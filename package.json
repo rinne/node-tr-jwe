@@ -1,6 +1,6 @@
 {
     "name": "tr-jwe",
-    "version": "2.2.0",
+    "version": "2.3.0",
     "description": "JSON Web Encryption (JWE) encrypt/decrypt for Node.js",
     "main": "jwe.js",
     "scripts": {

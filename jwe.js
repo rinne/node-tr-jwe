@@ -39,6 +39,12 @@ const AES_KW_IV = Buffer.from('a6a6a6a6a6a6a6a6', 'hex');
 // decompression bombs; tokens may be minted by anyone holding a public key.
 const DEFAULT_MAX_DECOMPRESSED_LENGTH = 64 * 1024 * 1024;
 
+// Upper bound for the recipients of a JSON-serialized token that
+// decryptJson and unwrapJson accept, unless the caller passes another
+// maxRecipients.
+// Finding the right recipient may cost a private-key operation for each.
+const DEFAULT_MAX_RECIPIENTS = 64;
+
 const encAlgOpts = {
     A128GCM: { keyLength: 128, nodeJsCipherId: 'aes-128-gcm' },
     A192GCM: { keyLength: 192, nodeJsCipherId: 'aes-192-gcm' },
@@ -51,6 +57,15 @@ const ecdhCurveOpts = {
     'P-521': { enc: 'A256GCM' }
 };
 
+// ECDH-ES key agreement with AES key wrap (RFC 7518 section 4.6): the Concat
+// KDF output wraps a random CEK. enc is the content encryption of a compact
+// token; encryptJson always uses JSON_ENC.
+const ecdhKwAlgOpts = {
+    'ECDH-ES+A128KW': { keyLength: 128, nodeJsCipherId: 'id-aes128-wrap', enc: 'A128GCM' },
+    'ECDH-ES+A192KW': { keyLength: 192, nodeJsCipherId: 'id-aes192-wrap', enc: 'A192GCM' },
+    'ECDH-ES+A256KW': { keyLength: 256, nodeJsCipherId: 'id-aes256-wrap', enc: 'A256GCM' }
+};
+
 // ML-KEM direct key encapsulation following draft-ietf-jose-pqc-kem-05.
 // The algorithm identifiers carry a collision-resistant suffix (RFC 7515
 // section 4.1.1) because the draft is not final; the construction is frozen
@@ -61,113 +76,82 @@ const mlKemAlgOpts = {
     'ML-KEM-1024@spinium.com': { jwkAlg: 'ML-KEM-1024', ctLength: 1568, enc: 'A256GCM' }
 };
 
+// ML-KEM Key Agreement with Key Wrapping (draft-ietf-jose-pqc-kem-05
+// section 6.2), suffixed and frozen at draft-05 semantics like the direct
+// mode: the KDF output, keydatalen being the key wrap key length, wraps a
+// random CEK with AES key wrap; "ek" carries the KEM ciphertext.
+const mlKemKwAlgOpts = {
+    'ML-KEM-512+A128KW@spinium.com': { jwkAlg: 'ML-KEM-512', ctLength: 768, keyLength: 128,
+                                       nodeJsCipherId: 'id-aes128-wrap', enc: 'A256GCM' },
+    'ML-KEM-768+A192KW@spinium.com': { jwkAlg: 'ML-KEM-768', ctLength: 1088, keyLength: 192,
+                                       nodeJsCipherId: 'id-aes192-wrap', enc: 'A256GCM' },
+    'ML-KEM-1024+A256KW@spinium.com': { jwkAlg: 'ML-KEM-1024', ctLength: 1568, keyLength: 256,
+                                        nodeJsCipherId: 'id-aes256-wrap', enc: 'A256GCM' }
+};
+
+// encryptJson encrypts the content once for all recipients, so they share
+// one content encryption.
+const JSON_ENC = 'A256GCM';
+
+// Key management modes that wrap a random CEK. Only these can share a CEK,
+// that is, serve several recipients of one token.
+const wrapModes = new Set([ 'kw', 'skw', 'rsa', 'ecdhkw', 'mlkemkw' ]);
+
 function encrypt(alg, jwk, data, options) {
     const p = _encryptPrelude(alg, jwk, options);
-    var headerData = { alg, enc: p.enc }, contentKey, encryptedContentKey;
-    switch (p.mode) {
-    case 'kw':
-        contentKey = Buffer.from(cipherKeyGen(p.enc).k, 'base64url');
-        encryptedContentKey = _kwWrapCek(alg, jwk, p.keyBytes, contentKey,
-                                         crypto.randomBytes(12), headerData);
-        break;
-    case 'skw':
-        contentKey = Buffer.from(cipherKeyGen(p.enc).k, 'base64url');
-        encryptedContentKey = _skwWrapCek(alg, jwk, p.keyBytes, contentKey);
-        break;
-    case 'rsa':
-        contentKey = Buffer.from(cipherKeyGen(p.enc).k, 'base64url');
-        encryptedContentKey = _rsaWrapCek(alg, jwk, contentKey);
-        break;
-    case 'dir':
-        contentKey = Buffer.from(jwk.k, 'base64url');
-        encryptedContentKey = Buffer.alloc(0);
-        break;
-    case 'ecdh':
-        contentKey = _ecdhCek(p.enc, p.keyBits, p.keyBytes, jwk,
-                              crypto.generateKeyPairSync('ec', { namedCurve: jwk.crv }),
-                              headerData);
-        encryptedContentKey = Buffer.alloc(0);
-        break;
-    case 'mlkem':
-        contentKey = _mlKemCek(alg, p.keyBits, p.keyBytes,
-                               crypto.encapsulate(crypto.createPublicKey({ key: jwk, format: 'jwk' })),
-                               headerData);
-        encryptedContentKey = Buffer.alloc(0);
-        break;
-    default:
-        throw new Error('Internal error');
-    }
+    const headerData = { alg, enc: p.enc };
+    const contentKey = (wrapModes.has(p.mode) ?
+                        Buffer.from(cipherKeyGen(p.enc).k, 'base64url') :
+                        null);
+    const km = _keyManagement(alg, jwk, p, contentKey, _kmAux(p, jwk), headerData);
     _headerKid(headerData, jwk);
-    const rawPlaintext = _rawPlaintext(data);
-    var plaintext = rawPlaintext;
-    if (p.compressOpt === true) {
-        plaintext = zlib.deflateRawSync(rawPlaintext);
-        headerData.zip = 'DEF';
-    } else if (p.compressOpt === 'auto') {
-        const deflated = zlib.deflateRawSync(rawPlaintext);
-        if (deflated.length < rawPlaintext.length) {
-            plaintext = deflated;
-            headerData.zip = 'DEF';
-        }
+    const z = _compress(_rawPlaintext(data), p.compressOpt);
+    if (z.zip) {
+        headerData.zip = z.zip;
     }
-    return _encryptFinish(headerData, contentKey, encryptedContentKey,
-                          plaintext, crypto.randomBytes(12), p.extendedReturn);
+    return _encryptFinish(headerData, km.contentKey, km.encryptedKey,
+                          z.plaintext, crypto.randomBytes(12), p.extendedReturn);
 }
 
 async function encryptAsync(alg, jwk, data, options) {
     const p = _encryptPrelude(alg, jwk, options);
-    var headerData = { alg, enc: p.enc }, contentKey, encryptedContentKey;
-    switch (p.mode) {
-    case 'kw':
-        contentKey = Buffer.from((await cipherKeyGenAsync(p.enc)).k, 'base64url');
-        encryptedContentKey = _kwWrapCek(alg, jwk, p.keyBytes, contentKey,
-                                         await randomBytes(12), headerData);
-        break;
-    case 'skw':
-        contentKey = Buffer.from((await cipherKeyGenAsync(p.enc)).k, 'base64url');
-        encryptedContentKey = _skwWrapCek(alg, jwk, p.keyBytes, contentKey);
-        break;
-    case 'rsa':
-        contentKey = Buffer.from((await cipherKeyGenAsync(p.enc)).k, 'base64url');
-        encryptedContentKey = _rsaWrapCek(alg, jwk, contentKey);
-        break;
-    case 'dir':
-        contentKey = Buffer.from(jwk.k, 'base64url');
-        encryptedContentKey = Buffer.alloc(0);
-        break;
-    case 'ecdh':
-        contentKey = _ecdhCek(p.enc, p.keyBits, p.keyBytes, jwk,
-                              await generateKeyPair('ec', { namedCurve: jwk.crv }),
-                              headerData);
-        encryptedContentKey = Buffer.alloc(0);
-        break;
-    case 'mlkem':
-        contentKey = _mlKemCek(alg, p.keyBits, p.keyBytes,
-                               await encapsulate(crypto.createPublicKey({ key: jwk, format: 'jwk' })),
-                               headerData);
-        encryptedContentKey = Buffer.alloc(0);
-        break;
-    default:
-        throw new Error('Internal error');
-    }
+    const headerData = { alg, enc: p.enc };
+    const contentKey = (wrapModes.has(p.mode) ?
+                        Buffer.from((await cipherKeyGenAsync(p.enc)).k, 'base64url') :
+                        null);
+    const km = _keyManagement(alg, jwk, p, contentKey, await _kmAuxAsync(p, jwk), headerData);
     _headerKid(headerData, jwk);
-    const rawPlaintext = _rawPlaintext(data);
-    var plaintext = rawPlaintext;
-    if (p.compressOpt === true) {
-        plaintext = await deflateRaw(rawPlaintext);
-        headerData.zip = 'DEF';
-    } else if (p.compressOpt === 'auto') {
-        const deflated = await deflateRaw(rawPlaintext);
-        if (deflated.length < rawPlaintext.length) {
-            plaintext = deflated;
-            headerData.zip = 'DEF';
-        }
+    const z = await _compressAsync(_rawPlaintext(data), p.compressOpt);
+    if (z.zip) {
+        headerData.zip = z.zip;
     }
-    return _encryptFinish(headerData, contentKey, encryptedContentKey,
-                          plaintext, await randomBytes(12), p.extendedReturn);
+    return _encryptFinish(headerData, km.contentKey, km.encryptedKey,
+                          z.plaintext, await randomBytes(12), p.extendedReturn);
 }
 
-function _encryptPrelude(alg, jwk, options) {
+// JWE JSON Serialization (RFC 7516 section 7.2.1, general syntax): the
+// content is encrypted once with a random CEK, and the CEK is wrapped for
+// each recipient separately.
+function encryptJson(recipients, data, options) {
+    const p = _encryptJsonPrelude(recipients, options);
+    const contentKey = Buffer.from(cipherKeyGen(JSON_ENC).k, 'base64url');
+    const rs = p.recipients.map((r) => _jsonRecipient(r, contentKey, _kmAux(r.p, r.jwk)));
+    const z = _compress(_rawPlaintext(data), p.compressOpt);
+    return _encryptJsonFinish(rs, contentKey, z, crypto.randomBytes(12), p.extendedReturn);
+}
+
+async function encryptJsonAsync(recipients, data, options) {
+    const p = _encryptJsonPrelude(recipients, options);
+    const contentKey = Buffer.from((await cipherKeyGenAsync(JSON_ENC)).k, 'base64url');
+    const rs = [];
+    for (const r of p.recipients) {
+        rs.push(_jsonRecipient(r, contentKey, await _kmAuxAsync(r.p, r.jwk)));
+    }
+    const z = await _compressAsync(_rawPlaintext(data), p.compressOpt);
+    return _encryptJsonFinish(rs, contentKey, z, await randomBytes(12), p.extendedReturn);
+}
+
+function _encryptOptions(options) {
     if (options === undefined || options === null) {
         options = {};
     }
@@ -190,6 +174,41 @@ function _encryptPrelude(alg, jwk, options) {
     if (! (extendedReturn === false || extendedReturn === true)) {
         throw new Error('Invalid extendedReturn option');
     }
+    return { compressOpt, extendedReturn };
+}
+
+function _encryptPrelude(alg, jwk, options) {
+    const o = _encryptOptions(options);
+    return Object.assign(o, _keyManagementPrelude(alg, jwk));
+}
+
+function _encryptJsonPrelude(recipients, options) {
+    const o = _encryptOptions(options);
+    if (! (Array.isArray(recipients) && (recipients.length > 0))) {
+        throw new Error('Invalid recipients');
+    }
+    o.recipients = recipients.map((r) => {
+        if (! _isObject(r)) {
+            throw new Error('Invalid recipient');
+        }
+        for (const k of Object.keys(r)) {
+            if (! [ 'alg', 'jwk' ].includes(k)) {
+                throw new Error('Unknown recipient member: ' + k);
+            }
+        }
+        const p = _keyManagementPrelude(r.alg, r.jwk);
+        if (! (wrapModes.has(p.mode) && (r.alg !== 'RSA1_5'))) {
+            throw new Error('Invalid encryption algorithm for JSON serialization');
+        }
+        return { alg: r.alg, jwk: r.jwk, p };
+    });
+    return o;
+}
+
+// Validates the algorithm and key of one recipient. keyBits and keyBytes
+// are the length of the key wrap key in the key wrapping modes and of the
+// content key otherwise; enc is the content encryption of a compact token.
+function _keyManagementPrelude(alg, jwk) {
     var mode, enc, keyBytes = 0, keyBits = 0;
     if (kwAlgOpts[alg]) {
         if (! (jwk && (jwk?.kty === 'oct') && (/^[0-9a-zA-Z_-]{22,43}$/.test(jwk.k)))) {
@@ -239,6 +258,14 @@ function _encryptPrelude(alg, jwk, options) {
         enc = ecdhCurveOpts[jwk?.crv].enc;
         keyBits = encAlgOpts[enc]?.keyLength ?? 0;
         keyBytes = Math.ceil(keyBits / 8);
+    } else if (Object.hasOwn(ecdhKwAlgOpts, alg)) {
+        if (! (jwk && (jwk?.kty === 'EC') && Object.hasOwn(ecdhCurveOpts, jwk.crv))) {
+            throw new Error('Invalid JWK key for ECDH');
+        }
+        mode = 'ecdhkw';
+        enc = ecdhKwAlgOpts[alg].enc;
+        keyBits = ecdhKwAlgOpts[alg].keyLength;
+        keyBytes = Math.ceil(keyBits / 8);
     } else if (mlKemAlgOpts[alg]) {
         if (! (jwk && (jwk?.kty === 'AKP') && (jwk?.alg === mlKemAlgOpts[alg].jwkAlg))) {
             throw new Error('Invalid JWK key for ML-KEM');
@@ -247,11 +274,90 @@ function _encryptPrelude(alg, jwk, options) {
         enc = mlKemAlgOpts[alg].enc;
         keyBits = encAlgOpts[enc]?.keyLength ?? 0;
         keyBytes = Math.ceil(keyBits / 8);
+    } else if (Object.hasOwn(mlKemKwAlgOpts, alg)) {
+        if (! (jwk && (jwk?.kty === 'AKP') && (jwk?.alg === mlKemKwAlgOpts[alg].jwkAlg))) {
+            throw new Error('Invalid JWK key for ML-KEM');
+        }
+        mode = 'mlkemkw';
+        enc = mlKemKwAlgOpts[alg].enc;
+        keyBits = mlKemKwAlgOpts[alg].keyLength;
+        keyBytes = Math.ceil(keyBits / 8);
     }
     if (! (keyBits && keyBytes)) {
         throw new Error('Invalid encryption algorithm');
     }
-    return { compressOpt, extendedReturn, mode, enc, keyBits, keyBytes };
+    return { mode, enc, keyBits, keyBytes };
+}
+
+// The randomness and slow key operations a key management mode needs, made
+// in advance so that the sync and async APIs share _keyManagement.
+function _kmAux(p, jwk) {
+    switch (p.mode) {
+    case 'kw':
+        return { kwIv: crypto.randomBytes(12) };
+    case 'ecdh':
+    case 'ecdhkw':
+        return { ephemeralKeys: crypto.generateKeyPairSync('ec', { namedCurve: jwk.crv }) };
+    case 'mlkem':
+    case 'mlkemkw':
+        return { encapsulation: crypto.encapsulate(crypto.createPublicKey({ key: jwk, format: 'jwk' })) };
+    }
+    return {};
+}
+
+async function _kmAuxAsync(p, jwk) {
+    switch (p.mode) {
+    case 'kw':
+        return { kwIv: await randomBytes(12) };
+    case 'ecdh':
+    case 'ecdhkw':
+        return { ephemeralKeys: await generateKeyPair('ec', { namedCurve: jwk.crv }) };
+    case 'mlkem':
+    case 'mlkemkw':
+        return { encapsulation: await encapsulate(crypto.createPublicKey({ key: jwk, format: 'jwk' })) };
+    }
+    return {};
+}
+
+// Key management for one recipient. The wrapping modes wrap the given
+// content key; the direct modes derive the content key. Parameters of the
+// mode (iv, tag, epk, ek) are added to headerData.
+function _keyManagement(alg, jwk, p, contentKey, aux, headerData) {
+    switch (p.mode) {
+    case 'kw':
+        return { contentKey,
+                 encryptedKey: _kwWrapCek(alg, jwk, p.keyBytes, contentKey, aux.kwIv, headerData) };
+    case 'skw':
+        return { contentKey,
+                 encryptedKey: _skwWrapCek(alg, jwk, p.keyBytes, contentKey) };
+    case 'rsa':
+        return { contentKey,
+                 encryptedKey: _rsaWrapCek(alg, jwk, contentKey) };
+    case 'ecdhkw':
+        return { contentKey,
+                 encryptedKey: _aesKwWrap(ecdhKwAlgOpts[alg].nodeJsCipherId,
+                                          _ecdhAgree(alg, p.keyBits, p.keyBytes, jwk,
+                                                     aux.ephemeralKeys, headerData),
+                                          contentKey) };
+    case 'mlkemkw':
+        return { contentKey,
+                 encryptedKey: _aesKwWrap(mlKemKwAlgOpts[alg].nodeJsCipherId,
+                                          _mlKemEncap(alg, p.keyBits, p.keyBytes,
+                                                      aux.encapsulation, headerData),
+                                          contentKey) };
+    case 'dir':
+        return { contentKey: Buffer.from(jwk.k, 'base64url'),
+                 encryptedKey: Buffer.alloc(0) };
+    case 'ecdh':
+        return { contentKey: _ecdhAgree(p.enc, p.keyBits, p.keyBytes, jwk,
+                                        aux.ephemeralKeys, headerData),
+                 encryptedKey: Buffer.alloc(0) };
+    case 'mlkem':
+        return { contentKey: _mlKemEncap(alg, p.keyBits, p.keyBytes,
+                                         aux.encapsulation, headerData),
+                 encryptedKey: Buffer.alloc(0) };
+    }
+    throw new Error('Internal error');
 }
 
 function _kwWrapCek(alg, jwk, keyBytes, contentKey, kwIv, headerData) {
@@ -278,8 +384,21 @@ function _skwWrapCek(alg, jwk, keyBytes, contentKey) {
     if (skwKey.length != keyBytes) {
         throw new Error('Invalid JWK key length');
     }
-    const skwCipher = crypto.createCipheriv(simpleKwAlgOpts[alg].nodeJsCipherId, skwKey, AES_KW_IV);
-    return Buffer.concat([skwCipher.update(contentKey), skwCipher.final()]);
+    return _aesKwWrap(simpleKwAlgOpts[alg].nodeJsCipherId, skwKey, contentKey);
+}
+
+function _aesKwWrap(nodeJsCipherId, wrapKey, contentKey) {
+    const cipher = crypto.createCipheriv(nodeJsCipherId, wrapKey, AES_KW_IV);
+    return Buffer.concat([ cipher.update(contentKey), cipher.final() ]);
+}
+
+function _aesKwUnwrap(nodeJsCipherId, wrapKey, encryptedKey) {
+    try {
+        const decipher = crypto.createDecipheriv(nodeJsCipherId, wrapKey, AES_KW_IV);
+        return Buffer.concat([ decipher.update(encryptedKey), decipher.final() ]);
+    } catch (_) {
+        throw new Error('Unable to unwrap key');
+    }
 }
 
 function _rsaWrapCek(alg, jwk, contentKey) {
@@ -288,31 +407,38 @@ function _rsaWrapCek(alg, jwk, contentKey) {
     return crypto.publicEncrypt({ key: rsaPubKey, ...rsaOpts }, contentKey);
 }
 
-function _ecdhCek(enc, keyBits, keyBytes, jwk, ephemeralKeys, headerData) {
+// Sender side of ECDH-ES: the Concat KDF output (the content key in direct
+// mode, the key wrap key with +A*KW). algId is the KDF AlgorithmID: enc in
+// direct mode, alg with key wrap (RFC 7518 section 4.6.2).
+function _ecdhAgree(algId, keyBits, keyBytes, jwk, ephemeralKeys, headerData) {
     const recipientKey = crypto.createPublicKey({ key: jwk, format: 'jwk' });
     const sharedSecret = crypto.diffieHellman({ privateKey: ephemeralKeys.privateKey,
                                                 publicKey: recipientKey });
     const epk = ephemeralKeys.publicKey.export({ format: 'jwk' });
-    const otherInfo = _ecdhOtherInfo(enc, keyBits);
-    const contentKey = crypto.createHash('sha256')
+    const otherInfo = _ecdhOtherInfo(algId, keyBits);
+    const derivedKey = crypto.createHash('sha256')
         .update(_uint32be(1))
         .update(sharedSecret)
         .update(otherInfo)
         .digest()
         .subarray(0, keyBytes);
     Object.assign(headerData, { epk });
-    return contentKey;
+    return derivedKey;
 }
 
-function _mlKemCek(alg, keyBits, keyBytes, encapsulation, headerData) {
+// Sender side of ML-KEM: the KDF output (the content key in direct mode,
+// the key wrap key with +A*KW).
+function _mlKemEncap(alg, keyBits, keyBytes, encapsulation, headerData) {
     Object.assign(headerData, { ek: encapsulation.ciphertext.toString('base64url') });
     return _mlKemKdf(alg, keyBits, keyBytes, encapsulation.sharedKey);
 }
 
 function _mlKemKdf(alg, keyBits, keyBytes, sharedKey) {
-    // draft-ietf-jose-pqc-kem-05: CEK = KMAC256(SS, AlgorithmID || SuppPubInfo,
-    // keydatalen, "") with AlgorithmID (the literal "alg" value) and SuppPubInfo
-    // encoded as in RFC 7518 section 4.6.2.
+    // draft-ietf-jose-pqc-kem-05: KMAC256(SS, AlgorithmID || SuppPubInfo,
+    // keydatalen, "") with AlgorithmID (the literal "alg" value) and
+    // SuppPubInfo encoded as in RFC 7518 section 4.6.2. keydatalen is the
+    // content key length in direct mode and the key wrap key length with
+    // key wrapping.
     const algBytes = Buffer.from(alg, 'ascii');
     return kmac256(sharedKey,
                    Buffer.concat([ _uint32be(algBytes.length), algBytes, _uint32be(keyBits) ]),
@@ -330,21 +456,41 @@ function _isMlKem(t) {
                /^[0-9a-zA-Z_-]+$/.test(t.headerData.ek));
 }
 
+function _isMlKemKw(t) {
+    // The CEK is random and wrapped, so any supported enc is acceptable.
+    return !! (Object.hasOwn(mlKemKwAlgOpts, t.headerData?.alg) &&
+               encAlgOpts[t.headerData?.enc] &&
+               (t.key.length > 0) &&
+               (typeof t.headerData?.ek === 'string') &&
+               /^[0-9a-zA-Z_-]+$/.test(t.headerData.ek));
+}
+
+// Recipient side of an ML-KEM token (_isMlKem or _isMlKemKw): the private
+// key, the KEM ciphertext and the length of the KDF output.
 function _mlKemPrep(t, jwk) {
     const alg = t.headerData.alg;
-    if (! (jwk && (jwk?.kty === 'AKP') && (jwk?.alg === mlKemAlgOpts[alg].jwkAlg))) {
+    const direct = Object.hasOwn(mlKemAlgOpts, alg);
+    const opts = direct ? mlKemAlgOpts[alg] : mlKemKwAlgOpts[alg];
+    if (! (jwk && (jwk?.kty === 'AKP') && (jwk?.alg === opts.jwkAlg))) {
         throw new Error('Invalid JWK key for ML-KEM');
     }
     const ct = Buffer.from(t.headerData.ek, 'base64url');
-    if (ct.length !== mlKemAlgOpts[alg].ctLength) {
+    if (ct.length !== opts.ctLength) {
         throw new Error('Invalid ML-KEM ciphertext');
     }
-    const keyBits = encAlgOpts[t.headerData.enc].keyLength;
+    const keyBits = direct ? encAlgOpts[t.headerData.enc].keyLength : opts.keyLength;
     return { alg,
+             direct,
+             opts,
              privateKey: crypto.createPrivateKey({ key: jwk, format: 'jwk' }),
              ct,
              keyBits,
              keyBytes: Math.ceil(keyBits / 8) };
+}
+
+function _mlKemFinish(t, m, sharedKey) {
+    const derivedKey = _mlKemKdf(m.alg, m.keyBits, m.keyBytes, sharedKey);
+    return m.direct ? derivedKey : _aesKwUnwrap(m.opts.nodeJsCipherId, derivedKey, t.key);
 }
 
 function _headerKid(headerData, jwk) {
@@ -367,28 +513,81 @@ function _rawPlaintext(data) {
     return Buffer.from(rawJson);
 }
 
+function _compress(rawPlaintext, compressOpt) {
+    if (compressOpt === false) {
+        return { plaintext: rawPlaintext, zip: undefined };
+    }
+    return _compressChoice(rawPlaintext, zlib.deflateRawSync(rawPlaintext), compressOpt);
+}
+
+async function _compressAsync(rawPlaintext, compressOpt) {
+    if (compressOpt === false) {
+        return { plaintext: rawPlaintext, zip: undefined };
+    }
+    return _compressChoice(rawPlaintext, await deflateRaw(rawPlaintext), compressOpt);
+}
+
+function _compressChoice(rawPlaintext, deflated, compressOpt) {
+    // 'auto' compresses only when it makes the payload smaller.
+    if ((compressOpt === true) || (deflated.length < rawPlaintext.length)) {
+        return { plaintext: deflated, zip: 'DEF' };
+    }
+    return { plaintext: rawPlaintext, zip: undefined };
+}
+
+function _gcmEncrypt(enc, contentKey, iv, aad, plaintext) {
+    const cipher = (crypto
+                    .createCipheriv(encAlgOpts[enc].nodeJsCipherId, contentKey, iv)
+                    .setAAD(aad));
+    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    return { ciphertext, tag: cipher.getAuthTag() };
+}
+
+function _cekJwk(enc, contentKey) {
+    return { kty: 'oct',
+             alg: enc,
+             k: contentKey.toString('base64url'),
+             key_ops: [ 'encrypt', 'decrypt' ] };
+}
+
 function _encryptFinish(headerData, contentKey, encryptedContentKey, plaintext, iv, extendedReturn) {
     const header = Buffer.from(JSON.stringify(headerData)).toString('base64url');
-    const cipher = (crypto
-                    .createCipheriv(encAlgOpts[headerData.enc].nodeJsCipherId, contentKey, iv)
-                    .setAAD(Buffer.from(header, 'ascii')));
-    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-    const tag = cipher.getAuthTag();
+    const c = _gcmEncrypt(headerData.enc, contentKey, iv, Buffer.from(header, 'ascii'), plaintext);
     const token = (header + '.' +
                    encryptedContentKey.toString('base64url') + '.' +
                    iv.toString('base64url') + '.' +
-                   ciphertext.toString('base64url') + '.' +
-                   tag.toString('base64url'));
+                   c.ciphertext.toString('base64url') + '.' +
+                   c.tag.toString('base64url'));
     if (extendedReturn) {
-        return {
-            token,
-            contentEncryptionKey: {
-                kty: 'oct',
-                alg: headerData.enc,
-                k: contentKey.toString('base64url'),
-                key_ops: [ 'encrypt', 'decrypt' ]
-            }
-        };
+        return { token, contentEncryptionKey: _cekJwk(headerData.enc, contentKey) };
+    }
+    return token;
+}
+
+function _jsonRecipient(r, contentKey, aux) {
+    const header = { alg: r.alg };
+    const km = _keyManagement(r.alg, r.jwk, r.p, contentKey, aux, header);
+    _headerKid(header, r.jwk);
+    return { header, encrypted_key: km.encryptedKey.toString('base64url') };
+}
+
+function _encryptJsonFinish(recipients, contentKey, z, iv, extendedReturn) {
+    // zip must be integrity protected (RFC 7516 section 4.1.3), so it goes
+    // to the protected header with enc. Everything about a recipient is in
+    // its own (unprotected) header.
+    const protectedData = { enc: JSON_ENC };
+    if (z.zip) {
+        protectedData.zip = z.zip;
+    }
+    const protectedHeader = Buffer.from(JSON.stringify(protectedData)).toString('base64url');
+    const c = _gcmEncrypt(JSON_ENC, contentKey, iv, Buffer.from(protectedHeader, 'ascii'), z.plaintext);
+    const token = { protected: protectedHeader,
+                    recipients,
+                    iv: iv.toString('base64url'),
+                    ciphertext: c.ciphertext.toString('base64url'),
+                    tag: c.tag.toString('base64url') };
+    if (extendedReturn) {
+        return { token, contentEncryptionKey: _cekJwk(JSON_ENC, contentKey) };
     }
     return token;
 }
@@ -423,15 +622,178 @@ function parse(token) {
     return r;
 }
 
-function _decryptPrelude(options) {
+// Parses a JWE JSON Serialization token, general or flattened syntax
+// (RFC 7516 section 7.2). Each recipient gets the union of the protected,
+// shared unprotected and per-recipient headers, which must be disjoint.
+function _parseJson(token, maxRecipients) {
+    var j = token;
+    if (typeof token === 'string') {
+        try {
+            j = JSON.parse(token);
+        } catch (_) {
+            throw new Error('Invalid JWE token');
+        }
+    }
+    const absentOr = (v, test) => ((v === undefined) || test(v));
+    if (! (_isObject(j) &&
+           _isB64(j.iv) && _isB64(j.ciphertext) && _isB64(j.tag) &&
+           absentOr(j.protected, _isB64) &&
+           absentOr(j.aad, _isB64) &&
+           absentOr(j.unprotected, _isObject))) {
+        throw new Error('Invalid JWE token');
+    }
+    var recipients;
+    if (j.recipients !== undefined) {
+        if (! (Array.isArray(j.recipients) &&
+               (j.recipients.length > 0) &&
+               (j.header === undefined) &&
+               (j.encrypted_key === undefined))) {
+            throw new Error('Invalid JWE token');
+        }
+        recipients = j.recipients;
+    } else {
+        recipients = [ { header: j.header, encrypted_key: j.encrypted_key } ];
+    }
+    if (recipients.length > maxRecipients) {
+        throw new Error('Too many JWE recipients');
+    }
+    const protectedData = (j.protected === undefined) ? {} : _headerObject(j.protected);
+    const shared = j.unprotected ?? {};
+    const r = {
+        // RFC 7516 section 5.1 step 14.
+        aad: Buffer.from((j.protected ?? '') + ((j.aad === undefined) ? '' : ('.' + j.aad)), 'ascii'),
+        iv: Buffer.from(j.iv, 'base64url'),
+        ciphertext: Buffer.from(j.ciphertext, 'base64url'),
+        tag: Buffer.from(j.tag, 'base64url'),
+        zip: protectedData.zip,
+        recipients: recipients.map((x) => {
+            if (! (_isObject(x) &&
+                   absentOr(x.header, _isObject) &&
+                   absentOr(x.encrypted_key, _isB64))) {
+                throw new Error('Invalid JWE token');
+            }
+            const header = x.header ?? {};
+            // zip must be integrity protected (RFC 7516 section 4.1.3).
+            if (Object.hasOwn(shared, 'zip') || Object.hasOwn(header, 'zip')) {
+                throw new Error('Invalid JWE header');
+            }
+            return { headerData: _jointHeader(protectedData, shared, header),
+                     key: Buffer.from(x.encrypted_key ?? '', 'base64url') };
+        })
+    };
+    if (! [ null, undefined, 'DEF' ].includes(r.zip)) {
+        throw new Error('Invalid payload compression');
+    }
+    // Direct encryption and direct key agreement determine the CEK by the
+    // recipient's key, so they allow only one recipient.
+    if ((r.recipients.length > 1) && r.recipients.some((x) => _isDirectAlg(x.headerData.alg))) {
+        throw new Error('Invalid JWE token');
+    }
+    return r;
+}
+
+function _jointHeader(...headers) {
+    // A null prototype keeps a "__proto__" member an ordinary member.
+    const joint = Object.create(null);
+    for (const h of headers) {
+        for (const k of Object.keys(h)) {
+            if (k in joint) {
+                throw new Error('Invalid JWE header');
+            }
+            joint[k] = h[k];
+        }
+    }
+    // No extension is understood, so any critical one fails the token
+    // (RFC 7515 section 4.1.11).
+    if ('crit' in joint) {
+        throw new Error('Invalid JWE header');
+    }
+    return joint;
+}
+
+function _headerObject(encoded) {
+    var h;
+    try {
+        h = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    } catch (_) {
+        h = undefined;
+    }
+    if (! _isObject(h)) {
+        throw new Error('Invalid JWE header');
+    }
+    return h;
+}
+
+function _isDirectAlg(alg) {
+    return ((alg === 'dir') || (alg === 'ECDH-ES') || Object.hasOwn(mlKemAlgOpts, alg));
+}
+
+function _isObject(v) {
+    return ((v !== null) && (typeof v === 'object') && ! Array.isArray(v));
+}
+
+function _isB64(v) {
+    return ((typeof v === 'string') && /^[0-9a-zA-Z_-]*$/.test(v));
+}
+
+// Recipients to try for a key, in order: those whose kid is the key's kid,
+// then those without a kid, then the rest.
+function _jsonCandidates(j, jwk) {
+    const kid = ((typeof jwk?.kid === 'string') && jwk.kid) ? jwk.kid : undefined;
+    if (kid === undefined) {
+        return j.recipients;
+    }
+    const rank = (r) => ((r.headerData.kid === kid) ? 0 : ((r.headerData.kid === undefined) ? 1 : 2));
+    return [ ...j.recipients ].sort((a, b) => (rank(a) - rank(b)));
+}
+
+// Finds the recipient the key opens: recovers its CEK and checks that the
+// CEK decrypts the content. Returns null if none does.
+function _jsonOpen(j, jwk) {
+    for (const r of _jsonCandidates(j, jwk)) {
+        try {
+            return _jsonOpenWith(j, r, _recoverCek(r, jwk));
+        } catch (_) {
+            continue;
+        }
+    }
+    return null;
+}
+
+async function _jsonOpenAsync(j, jwk) {
+    for (const r of _jsonCandidates(j, jwk)) {
+        try {
+            return _jsonOpenWith(j, r, await _recoverCekAsync(r, jwk));
+        } catch (_) {
+            continue;
+        }
+    }
+    return null;
+}
+
+function _jsonOpenWith(j, r, contentKey) {
+    const enc = r.headerData.enc;
+    if (! Object.hasOwn(encAlgOpts, enc)) {
+        throw new Error('Invalid encryption algorithm');
+    }
+    const plaintext = _dec(j.ciphertext,
+                           { kty: 'oct', alg: enc, k: contentKey.toString('base64url') },
+                           j.iv,
+                           j.tag,
+                           j.aad);
+    return { enc, contentKey, plaintext };
+}
+
+function _decryptPrelude(options, known) {
     if (options === undefined || options === null) {
         options = {};
     }
     if (! ((typeof options === 'object') && ! Array.isArray(options))) {
         throw new Error('Invalid options');
     }
+    known = known ?? [ 'maxDecompressedLength', 'maxRecipients' ];
     for (const k of Object.keys(options)) {
-        if (k !== 'maxDecompressedLength') {
+        if (! known.includes(k)) {
             throw new Error('Unknown option: ' + k);
         }
     }
@@ -439,11 +801,19 @@ function _decryptPrelude(options) {
     if (! (Number.isSafeInteger(maxDecompressedLength) && (maxDecompressedLength > 0))) {
         throw new Error('Invalid maxDecompressedLength option');
     }
-    return { maxDecompressedLength };
+    const maxRecipients = options.maxRecipients ?? DEFAULT_MAX_RECIPIENTS;
+    if (! (Number.isSafeInteger(maxRecipients) && (maxRecipients > 0))) {
+        throw new Error('Invalid maxRecipients option');
+    }
+    return { maxDecompressedLength, maxRecipients };
 }
 
+// decrypt and unwrap take compact tokens only, decryptJson and unwrapJson
+// JSON-serialized ones only. Keeping them apart means that a caller who
+// checks a compact token's header itself (say, pins the alg of a key) is
+// never handed a token of the other format by the same call.
 function decrypt(token, jwk, options) {
-    const { maxDecompressedLength } = _decryptPrelude(options);
+    const { maxDecompressedLength } = _decryptPrelude(options, [ 'maxDecompressedLength' ]);
     const t = parse(token);
     const enc = t.headerData?.enc;
     if (! encAlgOpts[enc]) {
@@ -488,7 +858,7 @@ function decrypt(token, jwk, options) {
 }
 
 async function decryptAsync(token, jwk, options) {
-    const { maxDecompressedLength } = _decryptPrelude(options);
+    const { maxDecompressedLength } = _decryptPrelude(options, [ 'maxDecompressedLength' ]);
     const t = parse(token);
     const enc = t.headerData?.enc;
     if (! encAlgOpts[enc]) {
@@ -532,6 +902,51 @@ async function decryptAsync(token, jwk, options) {
     return payload;
 }
 
+function decryptJson(token, jwk, options) {
+    const { maxDecompressedLength, maxRecipients } = _decryptPrelude(options);
+    const j = _parseJson(token, maxRecipients);
+    const plaintext = _jsonPlaintext(j, jwk, _jsonOpen(j, jwk));
+    if (j.zip !== 'DEF') {
+        return _jsonBufToObj(plaintext);
+    }
+    var inflated;
+    try {
+        inflated = zlib.inflateRawSync(plaintext, { maxOutputLength: maxDecompressedLength });
+    } catch (_) {
+        throw new Error('Unable to decrypt JWE token');
+    }
+    return _jsonBufToObj(inflated);
+}
+
+async function decryptJsonAsync(token, jwk, options) {
+    const { maxDecompressedLength, maxRecipients } = _decryptPrelude(options);
+    const j = _parseJson(token, maxRecipients);
+    const plaintext = _jsonPlaintext(j, jwk, await _jsonOpenAsync(j, jwk));
+    if (j.zip !== 'DEF') {
+        return _jsonBufToObj(plaintext);
+    }
+    var inflated;
+    try {
+        inflated = await inflateRaw(plaintext, { maxOutputLength: maxDecompressedLength });
+    } catch (_) {
+        throw new Error('Unable to decrypt JWE token');
+    }
+    return _jsonBufToObj(inflated);
+}
+
+// The content of a JSON token as opened by a recipient, or else, as with a
+// compact token, with the key taken as the content key itself.
+function _jsonPlaintext(j, jwk, opened) {
+    if (opened) {
+        return opened.plaintext;
+    }
+    try {
+        return _dec(j.ciphertext, jwk, j.iv, j.tag, j.aad);
+    } catch (_) {
+        throw new Error('Unable to decrypt JWE token');
+    }
+}
+
 function unwrap(token, jwk) {
     const t = parse(token);
     const enc = t.headerData?.enc;
@@ -539,12 +954,7 @@ function unwrap(token, jwk) {
         throw new Error('Invalid token encryption');
     }
     try {
-        const key = _recoverCek(t, jwk);
-        const wrappedJwk = { kty: 'oct',
-                             alg: t.headerData.enc,
-                             k: key.toString('base64url'),
-                             key_ops: [ 'encrypt', 'decrypt' ] };
-        return wrappedJwk;
+        return _cekJwk(t.headerData.enc, _recoverCek(t, jwk));
     } catch (_) {
         throw new Error('Unable to unwrap JWE wrapped key');
     }
@@ -557,17 +967,32 @@ async function unwrapAsync(token, jwk) {
         throw new Error('Invalid token encryption');
     }
     try {
-        const key = await _recoverCekAsync(t, jwk);
-        const wrappedJwk = { kty: 'oct',
-                             alg: t.headerData.enc,
-                             k: key.toString('base64url'),
-                             key_ops: [ 'encrypt', 'decrypt' ] };
-        return wrappedJwk;
+        return _cekJwk(t.headerData.enc, await _recoverCekAsync(t, jwk));
     } catch (_) {
         throw new Error('Unable to unwrap JWE wrapped key');
     }
 }
 
+function unwrapJson(token, jwk, options) {
+    const { maxRecipients } = _decryptPrelude(options, [ 'maxRecipients' ]);
+    const opened = _jsonOpen(_parseJson(token, maxRecipients), jwk);
+    if (! opened) {
+        throw new Error('Unable to unwrap JWE wrapped key');
+    }
+    return _cekJwk(opened.enc, opened.contentKey);
+}
+
+async function unwrapJsonAsync(token, jwk, options) {
+    const { maxRecipients } = _decryptPrelude(options, [ 'maxRecipients' ]);
+    const opened = await _jsonOpenAsync(_parseJson(token, maxRecipients), jwk);
+    if (! opened) {
+        throw new Error('Unable to unwrap JWE wrapped key');
+    }
+    return _cekJwk(opened.enc, opened.contentKey);
+}
+
+// The CEK of one recipient: t.headerData is its (joint) header and t.key
+// its encrypted key.
 function _recoverCek(t, jwk) {
     if ((kwAlgOpts[t.headerData?.alg] &&
          encAlgOpts[t.headerData?.enc] &&
@@ -601,10 +1026,21 @@ function _recoverCek(t, jwk) {
                (t.key.length === 0) &&
                (t.headerData?.epk?.kty === 'EC') &&
                ecdhCurveOpts[t.headerData?.epk?.crv]) {
-        return _ecdhKey(t.headerData.enc, t.headerData.epk, jwk, t.headerData.apu, t.headerData.apv);
-    } else if (_isMlKem(t)) {
+        return _ecdhKey(t.headerData.enc, encAlgOpts[t.headerData.enc].keyLength,
+                        t.headerData.epk, jwk, t.headerData.apu, t.headerData.apv);
+    } else if (Object.hasOwn(ecdhKwAlgOpts, t.headerData?.alg) &&
+               encAlgOpts[t.headerData?.enc] &&
+               (t.key.length > 0) &&
+               (t.headerData?.epk?.kty === 'EC') &&
+               Object.hasOwn(ecdhCurveOpts, t.headerData?.epk?.crv)) {
+        const opts = ecdhKwAlgOpts[t.headerData.alg];
+        return _aesKwUnwrap(opts.nodeJsCipherId,
+                            _ecdhKey(t.headerData.alg, opts.keyLength,
+                                     t.headerData.epk, jwk, t.headerData.apu, t.headerData.apv),
+                            t.key);
+    } else if (_isMlKem(t) || _isMlKemKw(t)) {
         const m = _mlKemPrep(t, jwk);
-        return _mlKemKdf(m.alg, m.keyBits, m.keyBytes, crypto.decapsulate(m.privateKey, m.ct));
+        return _mlKemFinish(t, m, crypto.decapsulate(m.privateKey, m.ct));
     }
     throw new Error('Invalid token encryption');
 }
@@ -620,9 +1056,9 @@ function _kwUnwrapKey(jwk, alg) {
 }
 
 async function _recoverCekAsync(t, jwk) {
-    if (_isMlKem(t)) {
+    if (_isMlKem(t) || _isMlKemKw(t)) {
         const m = _mlKemPrep(t, jwk);
-        return _mlKemKdf(m.alg, m.keyBits, m.keyBytes, await decapsulate(m.privateKey, m.ct));
+        return _mlKemFinish(t, m, await decapsulate(m.privateKey, m.ct));
     }
     return _recoverCek(t, jwk);
 }
@@ -651,11 +1087,11 @@ function _dec(ciphertext, jwk, iv, tag, aad) {
     }
 }
 
-function _ecdhKey(enc, epk, jwk, apu, apv) {
+// Recipient side of ECDH-ES: algId and keyBits as in _ecdhAgree.
+function _ecdhKey(algId, keyBits, epk, jwk, apu, apv) {
     if (! (jwk && (jwk?.kty === 'EC') && (jwk?.crv === epk?.crv))) {
         throw new Error('Invalid JWK key for ECDH');
     }
-    const keyBits = encAlgOpts[enc].keyLength;
     const keyBytes = Math.ceil(keyBits / 8);
     const privateKey = crypto.createPrivateKey({ key: jwk, format: 'jwk' });
     const publicKey = crypto.createPublicKey({ key: epk, format: 'jwk' });
@@ -664,16 +1100,16 @@ function _ecdhKey(enc, epk, jwk, apu, apv) {
             .createHash('sha256')
             .update(_uint32be(1))
             .update(sharedSecret)
-            .update(_ecdhOtherInfo(enc, keyBits, apu, apv))
+            .update(_ecdhOtherInfo(algId, keyBits, apu, apv))
             .digest()
             .subarray(0, keyBytes));
 }
 
-function _ecdhOtherInfo(enc, keyBits, apu, apv) {
+function _ecdhOtherInfo(algId, keyBits, apu, apv) {
     const apuBytes = apu ? Buffer.from(apu, 'base64url') : Buffer.alloc(0);
     const apvBytes = apv ? Buffer.from(apv, 'base64url') : Buffer.alloc(0);
-    return Buffer.concat([ _uint32be(enc.length),
-                           Buffer.from(enc, 'ascii'),
+    return Buffer.concat([ _uint32be(algId.length),
+                           Buffer.from(algId, 'ascii'),
                            _uint32be(apuBytes.length),
                            apuBytes,
                            _uint32be(apvBytes.length),
@@ -701,12 +1137,7 @@ function _simpleKwUnwrap(encryptedKey, alg, jwk) {
     if (wrapKey.length * 8 !== opts.keyLength) {
         throw new Error('Invalid JWK key length');
     }
-    try {
-        const decipher = crypto.createDecipheriv(opts.nodeJsCipherId, wrapKey, AES_KW_IV);
-        return Buffer.concat([ decipher.update(encryptedKey), decipher.final() ]);
-    } catch (_) {
-        throw new Error('Unable to unwrap key');
-    }
+    return _aesKwUnwrap(opts.nodeJsCipherId, wrapKey, encryptedKey);
 }
 
 function _rsaUnwrap(encryptedKey, alg, jwk) {
@@ -731,4 +1162,6 @@ function _uint32be(n) {
     return r;
 }
 
-module.exports = { encrypt, encryptAsync, decrypt, decryptAsync, unwrap, unwrapAsync };
+module.exports = { encrypt, encryptAsync, decrypt, decryptAsync, unwrap, unwrapAsync,
+                   encryptJson, encryptJsonAsync, decryptJson, decryptJsonAsync,
+                   unwrapJson, unwrapJsonAsync };
